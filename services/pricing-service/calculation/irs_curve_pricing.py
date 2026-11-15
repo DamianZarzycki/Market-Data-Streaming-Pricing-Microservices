@@ -1,13 +1,17 @@
 import logging
 from datetime import datetime
+from decimal import Decimal
 
 from instruments_pricing.irs_pricing_service import price_irs
 
 from shared.trading_shared.db import AsyncDBSessionManager
 from shared.trading_shared.enums import AssetClass, CurveType, SIMULATED_PROVIDER
+from shared.trading_shared.money import MONEY_Q, from_kernel
+from shared.trading_shared.terms import IrsTerms, terms_from_metadata
 
 import cache_service
 from calculation.formulas import current_timestamp
+from calculation.pricer import Pricer
 from calculation.valuation_feed import valuation_feed
 from calculation.valuation_state import valuation_state
 
@@ -15,26 +19,29 @@ from calculation.valuation_state import valuation_state
 class IrsCurvePricing:
     """Marks IRS trades from persisted yield curves."""
 
-    def price_trade(self, trade, curve):
+    def price(self, trade, market: dict) -> dict | None:
         params = trade.metadata_payload or {}
         required = ("notional", "fixed_rate", "maturity_years", "payments_per_year", "direction")
         missing = [key for key in required if params.get(key) is None]
-        if missing:
+        terms = terms_from_metadata(trade.asset_class, params)
+        if missing or not isinstance(terms, IrsTerms):
             logging.warning(
-                f"Skipping IRS trade {trade.trade_id}: missing params {missing} in metadata_payload"
+                "Skipping IRS trade %s: missing params %s in metadata_payload",
+                trade.trade_id,
+                missing,
             )
-            return
+            return None
 
         result = price_irs(
-            curve=curve,
-            notional=float(params["notional"]),
-            fixed_rate=float(params["fixed_rate"]),
-            maturity_years=float(params["maturity_years"]),
-            payments_per_year=int(params["payments_per_year"]),
-            direction=params["direction"],
+            curve=market,
+            notional=float(terms.notional),
+            fixed_rate=float(terms.fixed_rate),
+            maturity_years=float(terms.maturity_years),
+            payments_per_year=terms.payments_per_year,
+            direction=terms.direction,
         )
 
-        pv = round(result["pv"], 4)
+        pv = from_kernel(result["pv"], MONEY_Q)
         valuation_data = {
             "trade_id": str(trade.trade_id),
             "book_id": str(trade.book_id),
@@ -44,26 +51,30 @@ class IrsCurvePricing:
             "fair_value": pv,
             "market_value": pv,
             "unrealized_pnl": pv,
-            "realized_pnl": 0.0,
+            "realized_pnl": Decimal(0),
             "total_pnl": pv,
             "currency": trade.trade_currency,
             "valuation_time": current_timestamp(),
-            "market_data_provider": curve.get("provider"),
-            "market_data_timestamp": curve.get("as_of_time"),
+            "market_data_provider": market.get("provider"),
+            "market_data_timestamp": market.get("as_of_time"),
             "pricing_details": {
-                "fixed_leg_pv": round(result["fixed_leg_pv"], 4),
-                "floating_leg_pv": round(result["floating_leg_pv"], 4),
-                "receive_leg_pv": round(result["receive_leg_pv"], 4),
-                "pay_leg_pv": round(result["pay_leg_pv"], 4),
-                "direction": params["direction"],
-                "curve_currency": curve.get("currency"),
-                "curve_provider": curve.get("provider"),
-                "curve_name": curve.get("curve_name"),
-                "as_of_time": curve.get("as_of_time"),
+                "fixed_leg_pv": from_kernel(result["fixed_leg_pv"], MONEY_Q),
+                "floating_leg_pv": from_kernel(result["floating_leg_pv"], MONEY_Q),
+                "receive_leg_pv": from_kernel(result["receive_leg_pv"], MONEY_Q),
+                "pay_leg_pv": from_kernel(result["pay_leg_pv"], MONEY_Q),
+                "direction": terms.direction,
+                "curve_currency": market.get("currency"),
+                "curve_provider": market.get("provider"),
+                "curve_name": market.get("curve_name"),
+                "as_of_time": market.get("as_of_time"),
             },
         }
 
         valuation_feed.store_and_publish(trade, valuation_data)
+        return valuation_data
+
+    def price_trade(self, trade, curve):
+        return self.price(trade, curve)
 
     def _curve_payload_from_row(self, curve_row):
         return {
@@ -99,7 +110,7 @@ class IrsCurvePricing:
         )
         for trade in irs_trades:
             try:
-                self.price_trade(trade, curve)
+                self.price(trade, curve)
             except Exception as exc:
                 logging.error(f"Error pricing IRS trade {trade.trade_id}: {exc}")
 
@@ -150,4 +161,4 @@ class IrsCurvePricing:
             self.reprice_for_currency(currency, payload)
 
 
-irs_curve_pricing = IrsCurvePricing()
+irs_curve_pricing: Pricer[dict] = IrsCurvePricing()

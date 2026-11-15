@@ -4,8 +4,11 @@ import logging
 import httpx2
 from sqlalchemy import func, select
 
+from decimal import Decimal
+
 from shared.trading_shared.enums import TradeStatus
 from shared.trading_shared.env import env, env_float
+from shared.trading_shared.money import MONEY_Q, json_number, quantize, to_decimal
 from shared.trading_shared.models import Trade
 from shared.trading_shared.repositories import TradeRepository, ValuationRepository
 from shared.trading_shared.serialization import serialize
@@ -68,8 +71,8 @@ async def build_book_summary(payload: dict, session) -> dict:
     books = payload.get("books") or []
     aggregates = {
         book["book_id"]: {
-            "realized_pnl": 0.0,
-            "unrealized_pnl": 0.0,
+            "realized_pnl": Decimal(0),
+            "unrealized_pnl": Decimal(0),
             "active_trades": 0,
         }
         for book in books
@@ -89,10 +92,10 @@ async def build_book_summary(payload: dict, session) -> dict:
             continue
         stats = aggregates.get(
             book.get("book_id"),
-            {"realized_pnl": 0.0, "unrealized_pnl": 0.0, "active_trades": 0},
+            {"realized_pnl": Decimal(0), "unrealized_pnl": Decimal(0), "active_trades": 0},
         )
-        book["realized_pnl"] = round(stats["realized_pnl"], 4)
-        book["unrealized_pnl"] = round(stats["unrealized_pnl"], 4)
+        book["realized_pnl"] = json_number(quantize(to_decimal(stats["realized_pnl"]) or Decimal(0), MONEY_Q))
+        book["unrealized_pnl"] = json_number(quantize(to_decimal(stats["unrealized_pnl"]) or Decimal(0), MONEY_Q))
         book["active_trades"] = stats["active_trades"]
 
     logging.debug("Built book summary for %s books", len(books))

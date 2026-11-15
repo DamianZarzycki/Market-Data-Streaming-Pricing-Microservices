@@ -1,6 +1,8 @@
 import threading
+from decimal import Decimal
 
 from shared.trading_shared.env import env_int
+from shared.trading_shared.money import to_decimal
 
 valuation_cache = {}
 cache_lock = threading.Lock()
@@ -9,13 +11,8 @@ cache_lock = threading.Lock()
 MAX_VALUATIONS_PER_TRADE = env_int("BLOTTER_MAX_VALUATIONS_PER_TRADE", 20)
 
 
-def _as_float(value):
-    if value is None:
-        return 0.0
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return 0.0
+def _as_decimal(value) -> Decimal:
+    return to_decimal(value) or Decimal(0)
 
 
 class ValuationCacheService:
@@ -69,8 +66,8 @@ class ValuationCacheService:
                     continue
                 bucket = totals.get(book_id)
                 if bucket is None:
-                    bucket = {"realized_pnl": 0.0, "unrealized_pnl": 0.0}
+                    bucket = {"realized_pnl": Decimal(0), "unrealized_pnl": Decimal(0)}
                     totals[book_id] = bucket
-                bucket["realized_pnl"] += _as_float(latest.get("realized_pnl"))
-                bucket["unrealized_pnl"] += _as_float(latest.get("unrealized_pnl"))
+                bucket["realized_pnl"] += _as_decimal(latest.get("realized_pnl"))
+                bucket["unrealized_pnl"] += _as_decimal(latest.get("unrealized_pnl"))
         return totals

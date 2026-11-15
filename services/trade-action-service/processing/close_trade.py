@@ -2,12 +2,14 @@ import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import metrics
 from processing.pnl import closing_market_value, futures_multiplier, realized_pnl
 from shared.trading_shared.audit import append_audit
 from shared.trading_shared.enums import EntityType, EventType, Severity, TradeSide, TradeStatus
 from shared.trading_shared.models import Valuation
+from shared.trading_shared.money import json_number, to_decimal
 
 _SERVICE_NAME = "trade-action-service"
 
@@ -28,7 +30,7 @@ class ClosedTrade:
     trade: object
     trade_id: object
     symbol: object
-    realized_pnl: float
+    realized_pnl: Decimal
     process_note: str
 
 
@@ -126,7 +128,13 @@ def _provider_close_price(quote, trade, is_long: bool):
             f"quote from {trade.market_data_provider} for {trade.symbol} has neither "
             "the needed side nor a last price"
         )
-    return float(quote_price), quote.provider_timestamp or quote.received_at, None
+    parsed = to_decimal(quote_price)
+    if parsed is None:
+        return None, None, (
+            f"quote from {trade.market_data_provider} for {trade.symbol} has neither "
+            "the needed side nor a last price"
+        )
+    return parsed, quote.provider_timestamp or quote.received_at, None
 
 
 async def _resolve_close_price(db, trade, data, is_long: bool):
@@ -142,10 +150,7 @@ async def _resolve_close_price(db, trade, data, is_long: bool):
         return _provider_close_price(latest_quote, trade, is_long)
 
     raw_close_price = data.get("close_price")
-    try:
-        parsed_close_price = float(raw_close_price)
-    except (TypeError, ValueError):
-        parsed_close_price = None
+    parsed_close_price = to_decimal(raw_close_price)
     if parsed_close_price is None or parsed_close_price <= 0:
         return None, None, f"Invalid close_price: {raw_close_price!r}"
     return parsed_close_price, None, None
@@ -167,7 +172,7 @@ async def _reject_close_price(db, trade_id, action_type, client_request_id, symb
     metrics.record_error(action_type, client_request_id, symbol, price_error, enqueued_at)
 
 
-def _mark_closed(db, trade, data, close_price, market_data_timestamp, client_request_id, is_long: bool) -> float:
+def _mark_closed(db, trade, data, close_price, market_data_timestamp, client_request_id, is_long: bool) -> Decimal:
     trade.status = TradeStatus.CLOSED.value
     trade.close_price = close_price
     trade.close_reason = data.get("close_reason")
@@ -178,8 +183,8 @@ def _mark_closed(db, trade, data, close_price, market_data_timestamp, client_req
         close_metadata["close_client_request_id"] = client_request_id
         trade.metadata_payload = close_metadata
 
-    trade_price = float(trade.trade_price)
-    quantity = float(trade.quantity)
+    trade_price = to_decimal(trade.trade_price)
+    quantity = to_decimal(trade.quantity)
     multiplier = futures_multiplier(trade.asset_class, trade.metadata_payload)
     pnl = realized_pnl(is_long, trade_price, close_price, quantity, multiplier)
     value = closing_market_value(close_price, quantity, multiplier)
@@ -191,7 +196,7 @@ def _mark_closed(db, trade, data, close_price, market_data_timestamp, client_req
         valuation_time=closed_at,
         fair_value=value,
         market_value=value,
-        unrealized_pnl=0,
+        unrealized_pnl=Decimal(0),
         realized_pnl=pnl,
         total_pnl=pnl,
         currency=trade.trade_currency,
@@ -199,9 +204,9 @@ def _mark_closed(db, trade, data, close_price, market_data_timestamp, client_req
         market_data_timestamp=market_data_timestamp,
         market_data_reference=f"CLOSE:{trade.symbol}@{closed_at.isoformat()}",
         valuation_payload={
-            "close_price": close_price,
-            "trade_price": trade_price,
-            "quantity": quantity,
+            "close_price": json_number(close_price),
+            "trade_price": json_number(trade_price),
+            "quantity": json_number(quantity),
             "close_reason": data.get("close_reason"),
         },
     )

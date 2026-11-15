@@ -1,9 +1,8 @@
 import asyncio
 import logging
 from datetime import datetime, timezone
-from decimal import Decimal
-
 from shared.trading_shared.audit import AuditLogger
+from shared.trading_shared.money import to_decimal
 from shared.trading_shared.db import AsyncDBSessionManager
 from shared.trading_shared.enums import EntityType, EventType
 from shared.trading_shared.models import MarketDataProviderQuote, MarketDataSnapshot
@@ -30,9 +29,9 @@ async def db_worker():
                 provider=provider_name,
                 asset_class=quote["asset_class"],
                 symbol=symbol,
-                bid=None if quote.get("bid") is None else Decimal(str(quote["bid"])),
-                ask=None if quote.get("ask") is None else Decimal(str(quote["ask"])),
-                last=None if quote.get("last") is None else Decimal(str(quote["last"])),
+                bid=to_decimal(quote.get("bid")),
+                ask=to_decimal(quote.get("ask")),
+                last=to_decimal(quote.get("last")),
                 currency=quote.get("currency"),
                 provider_timestamp=_parse_timestamp(quote.get("provider_timestamp")),
                 received_at=_parse_timestamp(quote.get("received_at")) or datetime.now(timezone.utc),

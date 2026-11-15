@@ -1,10 +1,12 @@
 import logging
 from datetime import datetime, timezone
+from decimal import Decimal
 
 import httpx2
 from fastapi import status
 
 from shared.trading_shared.http_errors import ApiError
+from shared.trading_shared.money import PRICE_Q, json_number, quantize, to_decimal
 from core.audit import CURVE_SERVICE, record_error, record_query, record_success
 from core.polling import read_symbol_map
 from providers.curve_providers.ecb_provider import EcbProvider
@@ -34,8 +36,8 @@ def _as_utc_z(value: object) -> str | None:
     return text
 
 
-def _pln_per_unit(code: str, mid: float) -> float | None:
-    units = _NBP_UNITS.get(code, 1)
+def _pln_per_unit(code: str, mid: Decimal) -> Decimal | None:
+    units = Decimal(_NBP_UNITS.get(code, 1))
     if units == 0:
         return None
     per_unit = mid / units
@@ -44,7 +46,7 @@ def _pln_per_unit(code: str, mid: float) -> float | None:
     return per_unit
 
 
-def nbp_cross_rate(symbol: str, tenors: list, rates: list) -> float | None:
+def nbp_cross_rate(symbol: str, tenors: list, rates: list) -> Decimal | None:
     """Spot for a 6-letter pair from NBP Table A mids (PLN per foreign unit).
 
     EURUSD = EUR / USD. USDJPY scales the JPY mid by 100 because NBP quotes
@@ -54,18 +56,18 @@ def nbp_cross_rate(symbol: str, tenors: list, rates: list) -> float | None:
     if len(pair) != 6 or not pair.isalpha():
         return None
     base, quote = pair[:3], pair[3:]
-    mids: dict[str, float] = {}
+    mids: dict[str, Decimal] = {}
     for tenor, rate in zip(tenors, rates):
         if not isinstance(tenor, str) or rate is None:
             continue
-        try:
-            mids[tenor.strip().upper()] = float(rate)
-        except (TypeError, ValueError):
+        parsed = to_decimal(rate)
+        if parsed is None:
             continue
+        mids[tenor.strip().upper()] = parsed
 
-    def pln(code: str) -> float | None:
+    def pln(code: str) -> Decimal | None:
         if code == "PLN":
-            return 1.0
+            return Decimal(1)
         mid = mids.get(code)
         if mid is None:
             return None
@@ -75,7 +77,7 @@ def nbp_cross_rate(symbol: str, tenors: list, rates: list) -> float | None:
     quote_pln = pln(quote)
     if base_pln is None or quote_pln is None:
         return None
-    return round(base_pln / quote_pln, 6)
+    return quantize(base_pln / quote_pln, PRICE_Q)
 
 
 def parse_yield_symbol(symbol: str) -> tuple[str, str, str] | None:
@@ -95,16 +97,13 @@ def parse_yield_symbol(symbol: str) -> tuple[str, str, str] | None:
     return asset_class, currency, tenor
 
 
-def _rate_for_tenor(tenors: list, rates: list, tenor: str) -> float | None:
+def _rate_for_tenor(tenors: list, rates: list, tenor: str) -> Decimal | None:
     for stored_tenor, rate in zip(tenors, rates):
         if not isinstance(stored_tenor, str) or rate is None:
             continue
         if stored_tenor.strip().upper() != tenor:
             continue
-        try:
-            return float(rate)
-        except (TypeError, ValueError):
-            return None
+        return to_decimal(rate)
     return None
 
 
@@ -135,7 +134,7 @@ def quote_from_yield_curve(
         "symbol": symbol.strip().upper(),
         "bid": None,
         "ask": None,
-        "last": last,
+        "last": json_number(last),
         "currency": currency,
         "provider_timestamp": _as_utc_z(curve.get("as_of_time")),
         "received_at": _as_utc_z(curve.get("received_at")) or _as_utc_z(curve.get("created_at")) or now,
@@ -208,7 +207,7 @@ class CurveService:
                     "symbol": pair,
                     "bid": None,
                     "ask": None,
-                    "last": last,
+                    "last": json_number(last),
                     "currency": pair[3:],
                     "provider_timestamp": _as_utc_z(curve.get("as_of_time")),
                     "received_at": _as_utc_z(curve.get("created_at")) or now,

@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 
 from providers.quota_providers._base import BaseProvider, ProviderAPIError
 from shared.trading_shared.env import env_str
+from shared.trading_shared.money import json_number, to_decimal
 
 api_key: str = env_str("TWELVEDATA_API_KEY", "")
 
@@ -46,7 +47,7 @@ class TwelveDataProvider(BaseProvider):
             "symbol": symbol,
             "bid": None,
             "ask": None,
-            "last": float(data.get("close")),
+            "last": None if (close := to_decimal(data.get("close"))) is None else json_number(close),
             "currency": data.get("currency"),
             "provider_timestamp": provider_timestamp,
             "received_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

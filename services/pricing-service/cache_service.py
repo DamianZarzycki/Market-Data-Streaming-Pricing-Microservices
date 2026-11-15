@@ -1,8 +1,10 @@
 import logging
 import threading
 from dataclasses import dataclass
+from decimal import Decimal
 
 from shared.trading_shared.db import AsyncDBSessionManager
+from shared.trading_shared.money import to_decimal
 
 active_trades_cache = {}
 symbol_index = {}
@@ -18,8 +20,8 @@ class CachedTrade:
     symbol: str
     asset_class: str
     side: str
-    quantity: float
-    trade_price: float
+    quantity: Decimal
+    trade_price: Decimal
     trade_currency: str
     metadata_payload: dict | None
     market_data_provider: str | None
@@ -32,8 +34,8 @@ def _cached_from_row(row) -> CachedTrade:
         symbol=row.symbol,
         asset_class=row.asset_class,
         side=row.side,
-        quantity=float(row.quantity),
-        trade_price=float(row.trade_price),
+        quantity=to_decimal(row.quantity) or Decimal(0),
+        trade_price=to_decimal(row.trade_price) or Decimal(0),
         trade_currency=row.trade_currency,
         metadata_payload=row.metadata_payload,
         market_data_provider=row.market_data_provider,

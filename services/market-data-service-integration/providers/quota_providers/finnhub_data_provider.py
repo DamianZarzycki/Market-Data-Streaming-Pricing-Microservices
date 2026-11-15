@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 
 from providers.quota_providers._base import BaseProvider, ProviderAPIError
 from shared.trading_shared.env import env_str
+from shared.trading_shared.money import json_number, to_decimal
 
 api_key: str = env_str("FINNHUB_API_KEY", "")
 
@@ -37,13 +38,14 @@ class FinnhubProvider(BaseProvider):
                 timestamp, tz=timezone.utc
             ).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+        last = to_decimal(data.get("c"))
         return {
             "provider": "FINNHUB",
             "asset_class": "EQUITY",
             "symbol": symbol,
             "bid": None,
             "ask": None,
-            "last": data.get("c"),
+            "last": None if last is None else json_number(last),
             "currency": "USD",
             "provider_timestamp": provider_timestamp,
             "received_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

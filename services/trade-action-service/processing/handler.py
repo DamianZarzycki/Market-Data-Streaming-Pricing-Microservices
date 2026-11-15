@@ -5,6 +5,7 @@ from shared.trading_shared.db import AsyncDBSessionManager
 from processing.close_trade import ClosedTrade, close_trade
 from processing.open_trade import OpenedTrade, open_trade
 from shared.trading_shared.audit import append_audit
+from shared.trading_shared.money import json_number, to_decimal
 from shared.trading_shared.enums import (
     ActionType,
     EntityType,
@@ -78,7 +79,8 @@ async def _finish_close(db, data, closed: ClosedTrade, client_request_id, enqueu
     trade = closed.trade
     reference = None
     if trade is not None and trade.reference_price is not None:
-        reference = float(trade.reference_price)
+        parsed = to_decimal(trade.reference_price)
+        reference = json_number(parsed) if parsed is not None else None
     _stage(
         db,
         EventType.DB_CLOSE,

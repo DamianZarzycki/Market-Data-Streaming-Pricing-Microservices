@@ -43,7 +43,7 @@ DEFAULT_LIMITS = (
     },
 )
 
-
+# TODO SPRAWDZ PAMIEC PO ZMIANIE NA DECIMAL
 def seed() -> None:
     if env_optional("DATABASE_URL") is None:
         logging.error("DATABASE_URL is not set")

@@ -2,6 +2,7 @@ import logging
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -17,6 +18,14 @@ from shared.trading_shared.enums import (
     TradeStatus,
 )
 from shared.trading_shared.models import Instrument, Trade
+from shared.trading_shared.money import to_decimal
+from shared.trading_shared.terms import (
+    FuturesTerms,
+    IrsTerms,
+    OptionTerms,
+    SpotTerms,
+    metadata_from_terms,
+)
 
 _SERVICE_NAME = "trade-action-service"
 
@@ -30,21 +39,16 @@ class OpenedTrade:
     trade_values: dict
     process_note: str
 
+    def __repr__(self) -> str:
+        side = self.trade_values.get("side")
+        return f"OpenedTrade(trade_id={self.trade_id!r}, symbol={self.symbol!r}, side={side!r})"
+
 
 @dataclass(frozen=True)
 class _Terms:
-    metadata: dict | None
+    terms: SpotTerms | OptionTerms | IrsTerms | FuturesTerms
     trade_price: object
     process_note: str
-
-
-def _as_float(value):
-    if value is None or value == "":
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _normalize_trade_source(source_value):
@@ -85,10 +89,10 @@ async def _reject_open_trade(db, note, action_type, client_request_id, symbol, e
 async def _option_terms(db, data, action_type, client_request_id, symbol, enqueued_at) -> _Terms | None:
     option_right_type = data.get("option_right_type")
     option_type = data.get("option_type") or "EUROPEAN"
-    strike = _as_float(data.get("strike"))
-    volatility = _as_float(data.get("volatility"))
-    maturity_years = _as_float(data.get("maturity_years"))
-    option_price = _as_float(data.get("option_price"))
+    strike = to_decimal(data.get("strike"))
+    volatility = to_decimal(data.get("volatility"))
+    maturity_years = to_decimal(data.get("maturity_years"))
+    option_price = to_decimal(data.get("option_price"))
     missing_option = []
     if strike is None or strike <= 0:
         missing_option.append("strike")
@@ -113,15 +117,15 @@ async def _option_terms(db, data, action_type, client_request_id, symbol, enqueu
         )
         return None
     return _Terms(
-        metadata={
-            "spot": data.get("spot"),
-            "strike": strike,
-            "volatility": volatility,
-            "maturity_years": maturity_years,
-            "option_right_type": option_right_type,
-            "option_type": option_type,
-            "option_price": option_price,
-        },
+        terms=OptionTerms(
+            strike=strike,
+            volatility=volatility,
+            maturity_years=maturity_years,
+            option_right_type=option_right_type,
+            option_type=option_type,
+            option_price=option_price,
+            spot=to_decimal(data.get("spot")),
+        ),
         trade_price=option_price,
         process_note="option opened",
     )
@@ -146,26 +150,47 @@ async def _irs_terms(db, data, action_type, client_request_id, symbol, enqueued_
             enqueued_at,
         )
         return None
-    trade_price = data.get("trade_price")
+    notional = to_decimal(data.get("notional"))
+    fixed_rate = to_decimal(data.get("fixed_rate"))
+    maturity_years = to_decimal(data.get("maturity_years"))
+    if notional is None or fixed_rate is None or maturity_years is None:
+        logging.error(
+            "OPEN_TRADE IRS rejected: non-numeric params for client_request_id %s",
+            client_request_id,
+        )
+        await db.commit()
+        metrics.record_error(
+            action_type,
+            client_request_id,
+            symbol,
+            "non-numeric IRS params",
+            enqueued_at,
+        )
+        return None
+    try:
+        payments_per_year = int(data.get("payments_per_year", 1))
+    except (TypeError, ValueError):
+        payments_per_year = 1
+    trade_price = to_decimal(data.get("trade_price"))
     if trade_price is None:
         # An IRS opens with PV near 0.
-        trade_price = 0
+        trade_price = Decimal(0)
     return _Terms(
-        metadata={
-            "notional": data.get("notional"),
-            "fixed_rate": data.get("fixed_rate"),
-            "maturity_years": data.get("maturity_years"),
-            "payments_per_year": data.get("payments_per_year", 1),
-            "direction": data.get("direction"),
-        },
+        terms=IrsTerms(
+            notional=notional,
+            fixed_rate=fixed_rate,
+            maturity_years=maturity_years,
+            payments_per_year=payments_per_year,
+            direction=data.get("direction"),
+        ),
         trade_price=trade_price,
         process_note="IRS metadata",
     )
 
 
 async def _futures_terms(db, data, instrument, action_type, client_request_id, symbol, enqueued_at) -> _Terms | None:
-    multiplier = _as_float(data.get("contract_multiplier"))
-    trade_price = _as_float(data.get("trade_price"))
+    multiplier = to_decimal(data.get("contract_multiplier"))
+    trade_price = to_decimal(data.get("trade_price"))
     if multiplier is None or multiplier <= 0 or trade_price is None:
         await _reject_open_trade(
             db,
@@ -178,11 +203,12 @@ async def _futures_terms(db, data, instrument, action_type, client_request_id, s
         return None
     if instrument.asset_class == AssetClass.FUTURES.value:
         instrument.multiplier = multiplier
+    underlying = data.get("underlying_symbol")
     return _Terms(
-        metadata={
-            "contract_multiplier": multiplier,
-            "underlying_symbol": data.get("underlying_symbol"),
-        },
+        terms=FuturesTerms(
+            contract_multiplier=multiplier,
+            underlying_symbol=None if underlying is None else str(underlying),
+        ),
         trade_price=trade_price,
         process_note="futures metadata",
     )
@@ -198,7 +224,11 @@ async def _contract_terms(db, data, instrument, action_type, client_request_id, 
         return await _futures_terms(
             db, data, instrument, action_type, client_request_id, symbol, enqueued_at
         )
-    return _Terms(metadata=None, trade_price=data.get("trade_price"), process_note="trade created")
+    return _Terms(
+        terms=SpotTerms(),
+        trade_price=to_decimal(data.get("trade_price")),
+        process_note="trade created",
+    )
 
 
 async def _ignore_duplicate(db, action_type, client_request_id, symbol, enqueued_at) -> None:
@@ -245,16 +275,16 @@ async def open_trade(db, data, *, action_type, client_request_id, symbol, enqueu
         "symbol": symbol,
         "instrument_id": instrument.instrument_id,
         "side": data.get("side"),
-        "quantity": data.get("quantity"),
+        "quantity": to_decimal(data.get("quantity")),
         "trade_price": terms.trade_price,
         "trade_currency": data.get("currency"),
         "trade_date": now,
         "status": TradeStatus.ACTIVE.value,
         "source": _normalize_trade_source(data.get("source")),
         "market_data_provider": data.get("market_data_provider"),
-        "reference_price": data.get("reference_price"),
+        "reference_price": to_decimal(data.get("reference_price")),
         "reference_price_timestamp": parse_reference_timestamp(data.get("reference_price_timestamp")),
-        "metadata": terms.metadata if terms.metadata else None,
+        "metadata": metadata_from_terms(terms.terms),
         "opened_at": now,
         "created_at": now,
         "updated_at": now,

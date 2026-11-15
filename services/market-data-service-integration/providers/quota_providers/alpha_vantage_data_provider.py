@@ -3,14 +3,16 @@ from datetime import datetime, timezone
 
 from providers.quota_providers._base import BaseProvider, ProviderAPIError
 from shared.trading_shared.env import env_str
+from shared.trading_shared.money import json_number, to_decimal
 
 api_key: str = env_str("ALPHAVANTAGE_API_KEY", "")
 
 
-def _to_float(value):
-    if value is None or value == "":
+def _to_price(value):
+    parsed = to_decimal(value)
+    if parsed is None:
         return None
-    return float(value)
+    return json_number(parsed)
 
 
 class AlphaVantageProvider(BaseProvider):
@@ -57,7 +59,7 @@ class AlphaVantageProvider(BaseProvider):
             "symbol": quote.get("01. symbol"),
             "bid": None,
             "ask": None,
-            "last": _to_float(quote.get("05. price")),
+            "last": _to_price(quote.get("05. price")),
             "currency": "USD",
             "provider_timestamp": provider_timestamp,
             "received_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

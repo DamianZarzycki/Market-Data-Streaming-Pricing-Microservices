@@ -3,6 +3,8 @@ import datetime
 import logging
 import random
 import uuid
+from dataclasses import dataclass, replace
+from decimal import Decimal
 
 from sqlalchemy import func, select
 
@@ -10,6 +12,7 @@ from shared.trading_shared.http_errors import ApiError
 from shared.trading_shared.db import AsyncDBSessionManager
 from shared.trading_shared.enums import ActionType, AssetClass, TradeSide, TradeSource, TradeStatus
 from shared.trading_shared.models import Trade
+from shared.trading_shared.money import MONEY_Q, PRICE_Q, json_number, quantize, to_decimal
 
 from .config import generator_config
 from .http import (
@@ -26,6 +29,102 @@ from .lifecycle import record_generated
 
 _SEND_FAILED = "Failed to send trade intention to trade-action-service"
 _BATCH_SEND_FAILED = "Failed to send trade intentions to trade-action-service"
+
+
+def _wire(value: Decimal | None, quantum: Decimal | None = None):
+    if value is None:
+        return None
+    number = value if quantum is None else quantize(value, quantum)
+    return json_number(number)
+
+
+@dataclass(frozen=True)
+class CloseIntention:
+    client_request_id: str
+    trade_id: str
+    close_price: Decimal
+    symbol: str | None
+    close_reason: str
+    action_type: str = ActionType.CLOSE_TRADE.value
+
+    def to_payload(self) -> dict:
+        return {
+            "action_type": self.action_type,
+            "client_request_id": self.client_request_id,
+            "trade_id": self.trade_id,
+            "close_price": _wire(self.close_price, MONEY_Q),
+            "symbol": self.symbol,
+            "close_reason": self.close_reason,
+        }
+
+
+@dataclass(frozen=True)
+class OpenIntention:
+    client_request_id: str
+    book_id: object
+    asset_class: str | None
+    symbol: str | None
+    side: str
+    quantity: Decimal
+    trade_price: Decimal
+    currency: str
+    action_type: str = ActionType.OPEN_TRADE.value
+    market_data_provider: str | None = None
+    reference_price: Decimal | None = None
+    reference_price_timestamp: str | None = None
+    source: str | None = None
+    contract_multiplier: Decimal | None = None
+    underlying_symbol: str | None = None
+    notional: Decimal | None = None
+    fixed_rate: Decimal | None = None
+    maturity_years: Decimal | None = None
+    payments_per_year: int | None = None
+    direction: str | None = None
+    spot: Decimal | None = None
+    strike: Decimal | None = None
+    volatility: Decimal | None = None
+    option_right_type: str | None = None
+    option_type: str | None = None
+    option_price: Decimal | None = None
+
+    def to_payload(self) -> dict:
+        payload = {
+            "action_type": self.action_type,
+            "client_request_id": self.client_request_id,
+            "book_id": self.book_id,
+            "asset_class": self.asset_class,
+            "symbol": self.symbol,
+            "side": self.side,
+            "quantity": _wire(self.quantity),
+            "trade_price": _wire(self.trade_price, MONEY_Q),
+            "currency": self.currency,
+        }
+        optional = {
+            "market_data_provider": self.market_data_provider,
+            "reference_price": _wire(self.reference_price, PRICE_Q),
+            "reference_price_timestamp": self.reference_price_timestamp,
+            "source": self.source,
+            "contract_multiplier": _wire(self.contract_multiplier),
+            "underlying_symbol": self.underlying_symbol,
+            "notional": _wire(self.notional),
+            "fixed_rate": _wire(self.fixed_rate),
+            "maturity_years": _wire(self.maturity_years),
+            "payments_per_year": self.payments_per_year,
+            "direction": self.direction,
+            "spot": _wire(self.spot),
+            "strike": _wire(self.strike),
+            "volatility": _wire(self.volatility),
+            "option_right_type": self.option_right_type,
+            "option_type": self.option_type,
+            "option_price": _wire(self.option_price),
+        }
+        for key, value in optional.items():
+            if value is not None:
+                payload[key] = value
+        return payload
+
+
+Intention = OpenIntention | CloseIntention
 
 
 def generate_open_or_close_trade():
@@ -57,7 +156,7 @@ async def generate_and_send_to_trade_action_service_batch(count=None, *, wake_on
     actions = [generate_open_or_close_trade() for _ in range(count)]
     close_slots = sum(action == ActionType.CLOSE_TRADE.value for action in actions)
     closes = await _select_closes(close_slots, _close_source()) if close_slots else []
-    batch_payload = [_close_payload(row) for row in closes]
+    intentions: list[Intention] = [_close_intention(row) for row in closes]
 
     open_slots = count - len(closes)
     if open_slots:
@@ -66,17 +165,18 @@ async def generate_and_send_to_trade_action_service_batch(count=None, *, wake_on
             for _ in range(open_slots):
                 intention = _open_intention_from_context(*open_context)
                 if intention:
-                    batch_payload.append(intention)
+                    intentions.append(intention)
 
-    if not batch_payload:
+    if not intentions:
         logging.info("Couldn't generate any intentions for batch.")
         return None
 
-    if not await send_to_trade_action_service(batch_payload, wake_on_stop=wake_on_stop):
-        raise ApiError(502, _BATCH_SEND_FAILED, intentions=batch_payload)
+    payloads = [item.to_payload() for item in intentions]
+    if not await send_to_trade_action_service(payloads, wake_on_stop=wake_on_stop):
+        raise ApiError(502, _BATCH_SEND_FAILED, intentions=payloads)
 
-    record_generated(len(batch_payload))
-    return batch_payload
+    record_generated(len(payloads))
+    return payloads
 
 
 async def generate_and_send_to_trade_action_service(payload=None, *, wake_on_stop: bool = False):
@@ -101,15 +201,13 @@ async def generate_and_send_to_trade_action_service(payload=None, *, wake_on_sto
         logging.info("No intention generated.")
         return None
 
-    if not await send_to_trade_action_service(intention, wake_on_stop=wake_on_stop):
-        raise ApiError(502, _SEND_FAILED, intention=intention)
+    payload = intention.to_payload()
+    if not await send_to_trade_action_service(payload, wake_on_stop=wake_on_stop):
+        raise ApiError(502, _SEND_FAILED, intention=payload)
 
     record_generated(1)
-    logging.info(
-        "[Trade Generation] Generated intention %s.",
-        intention.get("client_request_id"),
-    )
-    return intention
+    logging.info("[Trade Generation] Generated %s.", intention)
+    return payload
 
 
 def generate_request_id():
@@ -146,28 +244,47 @@ def _tick_for_symbol(snapshot, symbol, asset_class):
     return None
 
 
-def _copy_tick_fields(tick, fields):
-    return {key: tick[key] for key in fields if tick.get(key) is not None}
+def _decimal_fields(tick, fields):
+    copied = {}
+    for key in fields:
+        raw = tick.get(key)
+        if raw is None:
+            continue
+        if key in ("direction", "option_right_type", "option_type"):
+            copied[key] = raw
+            continue
+        if key == "payments_per_year":
+            try:
+                copied[key] = int(raw)
+            except (TypeError, ValueError):
+                continue
+            continue
+        parsed = to_decimal(raw)
+        if parsed is not None:
+            copied[key] = parsed
+    return copied
 
 
-def _enrich_open_payload(payload, asset_class, tick):
+def _enrich_open_intention(intention: OpenIntention, asset_class, tick) -> OpenIntention:
     """Copy contract params from the live market-data tick onto an OPEN intent.
 
     IRS/OPTION pricing reads these from trade.metadata_payload — a generic
     equity-style OPEN (qty + random price) leaves them empty and gets skipped.
     """
     if not tick:
-        return payload
+        return intention
     if asset_class == AssetClass.IRS.value:
-        payload.update(_copy_tick_fields(tick, IRS_OPEN_FIELDS))
+        updates = _decimal_fields(tick, IRS_OPEN_FIELDS)
         if tick.get("currency"):
-            payload["currency"] = tick["currency"]
-        payload["trade_price"] = 0
-    elif asset_class == AssetClass.OPTION.value:
-        payload.update(_copy_tick_fields(tick, OPTION_OPEN_FIELDS))
+            updates["currency"] = tick["currency"]
+        updates["trade_price"] = Decimal(0)
+        return replace(intention, **updates)
+    if asset_class == AssetClass.OPTION.value:
+        updates = _decimal_fields(tick, OPTION_OPEN_FIELDS)
         if tick.get("currency"):
-            payload["currency"] = tick["currency"]
-    return payload
+            updates["currency"] = tick["currency"]
+        return replace(intention, **updates)
+    return intention
 
 
 async def generate_random_intention():
@@ -179,7 +296,7 @@ async def generate_random_intention():
         # mode still picks any active trade.
         closes = await _select_closes(1, _close_source())
         if closes:
-            return _close_payload(closes[0])
+            return _close_intention(closes[0])
         logging.info("No active trades found. Defaulting to opening a new trade.")
         action = ActionType.OPEN_TRADE.value
 
@@ -215,18 +332,19 @@ async def _select_closes(limit, source):
     return selected
 
 
-def _close_payload(row):
+def _close_intention(row) -> CloseIntention:
     trade_id, trade_price, symbol = row
-    payload = {
-        "action_type": ActionType.CLOSE_TRADE.value,
-        "client_request_id": generate_request_id(),
-        "trade_id": str(trade_id),
-        "close_price": round(float(trade_price) * random.uniform(0.98, 1.02), 4),
-        "symbol": symbol,
-        "close_reason": "RANDOM_TRADE_OUT",
-    }
-    logging.info("Success! Generated JSON for closing: %s", payload)
-    return payload
+    base = to_decimal(trade_price) or Decimal(0)
+    factor = Decimal(str(random.uniform(0.98, 1.02)))
+    intention = CloseIntention(
+        client_request_id=generate_request_id(),
+        trade_id=str(trade_id),
+        close_price=quantize(base * factor, MONEY_Q),
+        symbol=symbol,
+        close_reason="RANDOM_TRADE_OUT",
+    )
+    logging.info("Success! Generated %s", intention)
+    return intention
 
 
 async def _fetch_open_market_context():
@@ -270,19 +388,19 @@ async def _open_intention_from_http():
     return _open_intention_from_context(*context)
 
 
-def _quote_price(quote):
+def _quote_price(quote) -> Decimal | None:
     """Last traded price, or bid/ask when the provider did not send last."""
-    last = quote.get("last")
+    last = to_decimal(quote.get("last"))
     if last is not None:
-        return float(last)
-    bid = quote.get("bid")
-    ask = quote.get("ask")
+        return last
+    bid = to_decimal(quote.get("bid"))
+    ask = to_decimal(quote.get("ask"))
     if bid is not None and ask is not None:
-        return (float(bid) + float(ask)) / 2.0
+        return (bid + ask) / 2
     if bid is not None:
-        return float(bid)
+        return bid
     if ask is not None:
-        return float(ask)
+        return ask
     return None
 
 
@@ -353,43 +471,39 @@ def _open_from_provider_quote(book, book_asset_class, lookup_class, symbols_data
         return None
 
     side = random.choice([TradeSide.BUY.value, TradeSide.SELL.value])
-    payload = {
-        "action_type": ActionType.OPEN_TRADE.value,
-        "client_request_id": generate_request_id(),
-        "book_id": book.get("book_id"),
-        "asset_class": book_asset_class,
-        "symbol": quote.get("symbol"),
-        "side": side,
-        "quantity": random.randint(
-            generator_config["qty_min"],
-            generator_config["qty_max"],
-        ),
-        "trade_price": round(price, 4),
-        "currency": quote.get("currency") or "USD",
-        "market_data_provider": provider,
-        "reference_price": round(price, 6),
-        "reference_price_timestamp": timestamp,
-        "source": "GENERATED",
-    }
+    multiplier = None
+    underlying = None
     if lookup_class == AssetClass.FUTURES.value:
         raw = quote.get("raw_payload") if isinstance(quote.get("raw_payload"), dict) else {}
-        multiplier = raw.get("contract_multiplier")
-        try:
-            multiplier = float(multiplier)
-        except (TypeError, ValueError):
-            multiplier = None
+        multiplier = to_decimal(raw.get("contract_multiplier"))
         if multiplier is None or multiplier <= 0:
             logging.error(
                 "Operation aborted: futures quote %s has no contract_multiplier.",
                 quote.get("symbol"),
             )
             return None
-        payload["contract_multiplier"] = multiplier
-        if raw.get("underlying_symbol"):
-            payload["underlying_symbol"] = raw.get("underlying_symbol")
+        underlying = raw.get("underlying_symbol")
 
-    logging.info(f"Success! Generated JSON for opening: {payload}")
-    return payload
+    intention = OpenIntention(
+        client_request_id=generate_request_id(),
+        book_id=book.get("book_id"),
+        asset_class=book_asset_class,
+        symbol=quote.get("symbol"),
+        side=side,
+        quantity=Decimal(
+            random.randint(generator_config["qty_min"], generator_config["qty_max"])
+        ),
+        trade_price=quantize(price, MONEY_Q),
+        currency=quote.get("currency") or "USD",
+        market_data_provider=provider,
+        reference_price=quantize(price, PRICE_Q),
+        reference_price_timestamp=timestamp,
+        source="GENERATED",
+        contract_multiplier=multiplier,
+        underlying_symbol=underlying,
+    )
+    logging.info("Success! Generated %s", intention)
+    return intention
 
 
 def _open_intention_from_context(books_data, symbols_data, snapshot, use_provider=False):
@@ -436,38 +550,29 @@ def _open_intention_from_context(books_data, symbols_data, snapshot, use_provide
     symbol = random.choice(available_symbols)
     logging.info(f"Generated symbol: {symbol}")
 
-    payload = {
-        "action_type": ActionType.OPEN_TRADE.value,
-        "client_request_id": generate_request_id(),
-        "book_id": book.get("book_id"),
-        "asset_class": book_asset_class,
-        "symbol": symbol,
-        "side": random.choice([TradeSide.BUY.value, TradeSide.SELL.value]),
-        "quantity": random.randint(
-            generator_config["qty_min"],
-            generator_config["qty_max"],
+    sampled = Decimal(
+        str(random.uniform(generator_config["price_min"], generator_config["price_max"]))
+    )
+    intention = OpenIntention(
+        client_request_id=generate_request_id(),
+        book_id=book.get("book_id"),
+        asset_class=book_asset_class,
+        symbol=symbol,
+        side=random.choice([TradeSide.BUY.value, TradeSide.SELL.value]),
+        quantity=Decimal(
+            random.randint(generator_config["qty_min"], generator_config["qty_max"])
         ),
-        "trade_price": round(
-            random.uniform(
-                generator_config["price_min"],
-                generator_config["price_max"],
-            ),
-            4,
-        ),
-        "currency": "USD",
-    }
+        trade_price=quantize(sampled, MONEY_Q),
+        currency="USD",
+    )
     tick = _tick_for_symbol(snapshot, symbol, lookup_class)
-    payload = _enrich_open_payload(payload, lookup_class, tick)
+    intention = _enrich_open_intention(intention, lookup_class, tick)
     if lookup_class == AssetClass.IRS.value:
-        missing = [
-            key
-            for key in IRS_REQUIRED_FIELDS
-            if payload.get(key) is None
-        ]
+        missing = [key for key in IRS_REQUIRED_FIELDS if getattr(intention, key) is None]
         if missing:
             logging.error(
                 f"Operation aborted: IRS tick missing {missing} for {symbol}."
             )
             return None
-    logging.info(f"Success! Generated JSON for opening: {payload}")
-    return payload
+    logging.info("Success! Generated %s", intention)
+    return intention

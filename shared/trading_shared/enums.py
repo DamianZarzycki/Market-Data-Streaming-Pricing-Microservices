@@ -1,23 +1,23 @@
-from enum import Enum
+from enum import StrEnum
 
-class TradeSide(str, Enum):
+class TradeSide(StrEnum):
     BUY = "BUY"
     SELL = "SELL"
 
-class TradeStatus(str, Enum):
+class TradeStatus(StrEnum):
     ACTIVE = "ACTIVE"
     CLOSED = "CLOSED"
     CANCELLED = "CANCELLED"
 
-class ActionType(str, Enum):
+class ActionType(StrEnum):
     OPEN_TRADE = "OPEN_TRADE"
     CLOSE_TRADE = "CLOSE_TRADE"
 
-class TradeSource(str, Enum):
+class TradeSource(StrEnum):
     GENERATED = "GENERATED"
     TRADING_TICKET = "TRADING_TICKET"
 
-class CurveType(str, Enum):
+class CurveType(StrEnum):
     YIELD_CURVE = "YIELD_CURVE"
     FX_FORWARD_CURVE = "FX_FORWARD_CURVE"
     DISCOUNT_CURVE = "DISCOUNT_CURVE"
@@ -27,12 +27,12 @@ class CurveType(str, Enum):
 # prefer a real FRED/ECB row over the generator when both exist.
 SIMULATED_PROVIDER = "SIMULATED"
 
-class SnapshotType(str, Enum):
+class SnapshotType(StrEnum):
     FULL = "FULL"
     SPOT = "SPOT"
     CURVE = "CURVE"
 
-class EventType(str, Enum):
+class EventType(StrEnum):
     DB_CREATE = "DB_CREATE"
     DB_UPDATE = "DB_UPDATE"
     DB_DELETE = "DB_DELETE"
@@ -48,18 +48,18 @@ class EventType(str, Enum):
     FETCH_SUCCESS = "FETCH_SUCCESS"
     FETCH_ERROR = "FETCH_ERROR"
 
-class EntityType(str, Enum):
+class EntityType(StrEnum):
     TRADE = "TRADE"
     BOOK = "BOOK"
     VALUATION = "VALUATION"
     MARKET_DATA = "MARKET_DATA"
 
-class Severity(str, Enum):
+class Severity(StrEnum):
     INFO = "INFO"
     WARNING = "WARNING"
     ERROR = "ERROR"
 
-class AssetClass(str, Enum):
+class AssetClass(StrEnum):
     EQUITY = "EQUITY"
     BOND = "BOND"
     FX = "FX"
@@ -69,22 +69,22 @@ class AssetClass(str, Enum):
     COMMODITY = "COMMODITY"
     BENCHMARK = "BENCHMARK"
 
-class IRSDirection(str, Enum):
+class IRSDirection(StrEnum):
     PAY_FIXED_RECEIVE_FLOAT = "PAY_FIXED_RECEIVE_FLOAT"
     RECEIVE_FIXED_PAY_FLOAT = "RECEIVE_FIXED_PAY_FLOAT"
 
-class OptionType(str, Enum):
+class OptionType(StrEnum):
     EUROPEAN = "EUROPEAN"
 
-class OptionRightType(str, Enum):
+class OptionRightType(StrEnum):
     CALL = "CALL"
     PUT = "PUT"
 
-class ServiceStatus(str, Enum):
+class ServiceStatus(StrEnum):
     UP = "UP"
     DOWN = "DOWN"
 
-class ConnectionStatus(str, Enum):
+class ConnectionStatus(StrEnum):
     CONNECTED = "CONNECTED"
     DISCONNECTED = "DISCONNECTED"
     RECONNECTING = "RECONNECTING"

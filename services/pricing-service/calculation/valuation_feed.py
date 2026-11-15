@@ -6,6 +6,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from shared.trading_shared.env import env_int
+from shared.trading_shared.money import json_number
 
 from calculation.valuation_state import valuation_state
 
@@ -22,7 +23,7 @@ def _json_safe(value):
     if isinstance(value, datetime):
         return value.isoformat()
     if isinstance(value, Decimal):
-        return float(value)
+        return json_number(value)
     if isinstance(value, UUID):
         return str(value)
     if isinstance(value, dict):

@@ -1,4 +1,5 @@
 import asyncio
+from decimal import Decimal
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -599,7 +600,7 @@ def test_book_value_uses_the_largest_currency(pricing):
         "currency": "EUR",
     }
 
-    assert pricing["book_metrics"].snapshot_book_values()["b"] == ("EUR", -40.0)
+    assert pricing["book_metrics"].snapshot_book_values()["b"] == ("EUR", Decimal("-40"))
 
 
 def test_external_curve_skips_the_simulator_db_read(pricing, monkeypatch):

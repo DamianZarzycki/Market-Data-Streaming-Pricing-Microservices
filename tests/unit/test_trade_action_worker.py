@@ -1,6 +1,7 @@
 import asyncio
 import sys
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -131,11 +132,11 @@ def test_freshness_and_close_reads_skip_the_raw_payload():
 
 def test_zero_pnl_stays_zero_and_futures_use_the_contract_multiplier():
     pnl = _loaded().pnl
-    assert pnl.realized_pnl(True, 10, 10, 5, 1) == 0.0
-    assert pnl.realized_pnl(True, 10, 12, 2, 50) == 200.0
-    assert pnl.realized_pnl(False, 12, 10, 2, 50) == 200.0
-    assert pnl.futures_multiplier("EQUITY", {"contract_multiplier": 50}) == 1.0
-    assert pnl.closing_market_value(12, 2, 50) == 1200.0
+    assert pnl.realized_pnl(True, 10, 10, 5, 1) == Decimal("0.0000")
+    assert pnl.realized_pnl(True, 10, 12, 2, 50) == Decimal("200.0000")
+    assert pnl.realized_pnl(False, 12, 10, 2, 50) == Decimal("200.0000")
+    assert pnl.futures_multiplier("EQUITY", {"contract_multiplier": 50}) == Decimal(1)
+    assert pnl.closing_market_value(12, 2, 50) == Decimal("1200.0000")
 
 
 def test_reference_timestamp_accepts_iso_8601_with_z():
@@ -227,9 +228,9 @@ def test_futures_open_stores_the_multiplier_on_the_instrument():
             enqueued_at=1.0,
         )
     )
-    assert instrument.multiplier == 50.0
+    assert instrument.multiplier == Decimal("50")
     assert opened.trade_values["metadata"]["contract_multiplier"] == 50.0
-    assert opened.trade_values["trade_price"] == 10.0
+    assert opened.trade_values["trade_price"] == Decimal("10")
 
 
 def test_futures_open_without_a_multiplier_is_counted_as_an_error():
@@ -278,10 +279,10 @@ def test_flat_close_writes_zero_pnl_and_does_not_commit_yet():
         )
     )
     valuation = db.valuations.add.call_args[0][0]
-    assert closed.realized_pnl == 0.0
-    assert valuation.realized_pnl == 0.0
-    assert valuation.total_pnl == 0.0
-    assert valuation.fair_value == 20.0
+    assert closed.realized_pnl == Decimal("0.0000")
+    assert valuation.realized_pnl == Decimal("0.0000")
+    assert valuation.total_pnl == Decimal("0.0000")
+    assert valuation.fair_value == Decimal("20.0000")
     assert trade.status == "CLOSED"
     db.commit.assert_not_awaited()
 
@@ -312,9 +313,9 @@ def test_futures_close_applies_the_contract_multiplier():
         )
     )
     valuation = db.valuations.add.call_args[0][0]
-    assert closed.realized_pnl == 200.0
-    assert valuation.fair_value == 1200.0
-    assert valuation.market_value == 1200.0
+    assert closed.realized_pnl == Decimal("200.0000")
+    assert valuation.fair_value == Decimal("1200.0000")
+    assert valuation.market_value == Decimal("1200.0000")
 
 
 def test_provider_close_uses_the_book_side_and_not_the_full_quote_row():

@@ -1,5 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
+
+from shared.trading_shared.money import json_number
 from uuid import UUID
 
 from sqlalchemy import inspect as sa_inspect
@@ -17,7 +19,7 @@ def serialize(obj):
         elif isinstance(val, datetime):
             result[attr.key] = val.isoformat()
         elif isinstance(val, Decimal):
-            result[attr.key] = float(val)
+            result[attr.key] = json_number(val)
         else:
             result[attr.key] = val
     return result

@@ -1,4 +1,5 @@
 import logging
+from decimal import Decimal
 
 from instruments_pricing.option_pricing_service import (
     calculate_european_call_option_price,
@@ -6,9 +7,12 @@ from instruments_pricing.option_pricing_service import (
 )
 
 from shared.trading_shared.enums import AssetClass, OptionRightType
+from shared.trading_shared.money import MONEY_Q, PRICE_Q, from_kernel, quantize, to_decimal
+from shared.trading_shared.terms import OptionTerms, terms_from_metadata
 
 import cache_service
-from calculation.formulas import calculate_bond_pv, calculate_pnl, current_timestamp, futures_multiplier
+from calculation.formulas import bond_price, calculate_pnl, current_timestamp, futures_multiplier
+from calculation.pricer import Pricer
 from calculation.valuation_feed import valuation_feed
 
 _PRICED_FROM_TICK = {
@@ -24,132 +28,127 @@ _PRICED_FROM_TICK = {
 class SimulatorPricing:
     """Marks trades from the simulator stream."""
 
-    def price_trade(self, tick, trade, asset_type):
-        """Calculate fair value and PnL for a single active trade, then persist and publish."""
+    def _option_premium(self, terms: OptionTerms, spot: Decimal, volatility: Decimal):
+        option_details = {
+            "spot": float(spot),
+            "strike": float(terms.strike),
+            "volatility": float(volatility),
+            "maturity_years": float(terms.maturity_years),
+        }
+        if terms.option_right_type == OptionRightType.CALL.value:
+            return from_kernel(calculate_european_call_option_price(option_details), PRICE_Q)
+        if terms.option_right_type == OptionRightType.PUT.value:
+            return from_kernel(calculate_european_put_option_price(option_details), PRICE_Q)
+        logging.error("Unknown option right type: %s", terms.option_right_type)
+        return None
 
-        quantity = float(trade.quantity)
-        trade_price = float(trade.trade_price)
-        side = trade.side
-        trade_id = str(trade.trade_id)
-        symbol = trade.symbol
-        multiplier = 1.0
-        current_price = None
-        fair_value = None
-        market_value = None
-
-        if asset_type == AssetClass.EQUITY.value:
-            bid = tick.get("bid")
-            ask = tick.get("ask")
-            if bid is None or ask is None:
-                return
-            current_price = (bid + ask) / 2.0
-            fair_value = round(current_price * quantity, 4)
-            market_value = fair_value
-
-        elif asset_type == AssetClass.BOND.value:
-            bond_yield = tick.get("yield")
-            if bond_yield is None:
-                return
-            current_price = calculate_bond_pv(bond_yield)
-            fair_value = round(current_price * quantity, 4)
-            market_value = fair_value
-
-        elif asset_type == AssetClass.FX.value:
-            spot = tick.get("spot")
-            if spot is None:
-                return
-            domestic_rate = tick.get("domestic_rate")
-            foreign_rate = tick.get("foreign_rate")
-            if domestic_rate is None or foreign_rate is None:
-                current_price = float(spot)
-            else:
-                tenor_years = tick.get("tenor_years", 1)
-                current_price = spot * (1 + domestic_rate * tenor_years) / (1 + foreign_rate * tenor_years)
-            fair_value = round(current_price * quantity, 4)
-            market_value = fair_value
-
-        elif asset_type == AssetClass.COMMODITY.value:
-            spot = tick.get("spot") or tick.get("price")
-            if spot is None:
-                return
-            current_price = float(spot)
-            fair_value = round(current_price * quantity, 4)
-            market_value = fair_value
-
-        elif asset_type == AssetClass.FUTURES.value:
-            futures_price = tick.get("futures_price") or tick.get("price")
-            if futures_price is None:
-                return
-            current_price = float(futures_price)
-            multiplier = futures_multiplier(trade, tick)
-            fair_value = round(current_price * multiplier * quantity, 4)
-            market_value = fair_value
-
-        elif asset_type == AssetClass.OPTION.value:
-            spot = tick.get("spot")
-            volatility = tick.get("volatility")
-            params = trade.metadata_payload or {}
-            strike = params.get("strike")
-            maturity_years = params.get("maturity_years")
-            option_right_type = params.get("option_right_type")
-            if (
-                spot is None
-                or volatility is None
-                or strike is None
-                or maturity_years is None
-                or option_right_type is None
-            ):
-                logging.warning(
-                    f"Skipping OPTION trade {trade.trade_id}: missing inputs "
-                    f"(spot/volatility from tick, strike/maturity/right from metadata)"
-                )
-                return
-            option_details = {
-                "spot": float(spot),
-                "strike": float(strike),
-                "volatility": float(volatility),
-                "maturity_years": float(maturity_years),
-            }
-            if option_right_type == OptionRightType.CALL.value:
-                current_price = calculate_european_call_option_price(option_details)
-            elif option_right_type == OptionRightType.PUT.value:
-                current_price = calculate_european_put_option_price(option_details)
-            else:
-                logging.error(f"Unknown option right type: {option_right_type}")
-                return
-            fair_value = round(current_price * quantity, 4)
-            market_value = fair_value
-
-        else:
-            return
-
-        if current_price is None:
-            return
-
-        current_price = round(current_price, 6)
-        unrealized_pnl = calculate_pnl(side, trade_price, current_price, quantity, multiplier)
-        realized_pnl = 0.0
-        total_pnl = round(unrealized_pnl + realized_pnl, 4)
-        valuation_time = current_timestamp()
-
+    def _mark(self, trade, asset_type, current_price, fair_value, multiplier) -> dict | None:
+        quantity = to_decimal(trade.quantity)
+        trade_price = to_decimal(trade.trade_price)
+        if quantity is None or trade_price is None or current_price is None or fair_value is None:
+            return None
+        current_price = quantize(current_price, PRICE_Q)
+        fair_value = quantize(fair_value, MONEY_Q)
+        unrealized_pnl = calculate_pnl(trade.side, trade_price, current_price, quantity, multiplier)
+        realized_pnl = Decimal(0)
         valuation_data = {
-            "trade_id": trade_id,
+            "trade_id": str(trade.trade_id),
             "book_id": str(trade.book_id),
             "asset_class": asset_type,
-            "symbol": symbol,
-            "side": side,
+            "symbol": trade.symbol,
+            "side": trade.side,
             "fair_value": fair_value,
-            "market_value": market_value,
+            "market_value": fair_value,
             "current_price": current_price,
-            "entry_price": round(trade_price, 6),
+            "entry_price": quantize(trade_price, PRICE_Q),
             "unrealized_pnl": unrealized_pnl,
             "realized_pnl": realized_pnl,
-            "total_pnl": total_pnl,
+            "total_pnl": quantize(unrealized_pnl + realized_pnl, MONEY_Q),
             "currency": trade.trade_currency,
-            "valuation_time": valuation_time,
+            "valuation_time": current_timestamp(),
         }
-
         valuation_feed.store_and_publish(trade, valuation_data)
+        return valuation_data
+
+    def price(self, trade, market: dict) -> dict | None:
+        """Calculate fair value and PnL for a single active trade, then persist and publish."""
+        asset_type = market.get("asset_type") or trade.asset_class
+        quantity = to_decimal(trade.quantity)
+        if quantity is None:
+            return None
+        multiplier = Decimal(1)
+
+        if asset_type == AssetClass.EQUITY.value:
+            bid = to_decimal(market.get("bid"))
+            ask = to_decimal(market.get("ask"))
+            if bid is None or ask is None:
+                return None
+            current_price = (bid + ask) / 2
+            fair_value = current_price * quantity
+
+        elif asset_type == AssetClass.BOND.value:
+            bond_yield = market.get("yield")
+            if bond_yield is None:
+                return None
+            current_price = bond_price(bond_yield)
+            fair_value = current_price * quantity
+
+        elif asset_type == AssetClass.FX.value:
+            spot = to_decimal(market.get("spot"))
+            if spot is None:
+                return None
+            domestic_rate = to_decimal(market.get("domestic_rate"))
+            foreign_rate = to_decimal(market.get("foreign_rate"))
+            if domestic_rate is None or foreign_rate is None:
+                current_price = spot
+            else:
+                tenor_years = to_decimal(market.get("tenor_years")) or Decimal(1)
+                current_price = spot * (1 + domestic_rate * tenor_years) / (1 + foreign_rate * tenor_years)
+            fair_value = current_price * quantity
+
+        elif asset_type == AssetClass.COMMODITY.value:
+            spot = to_decimal(market.get("spot") if market.get("spot") is not None else market.get("price"))
+            if spot is None:
+                return None
+            current_price = spot
+            fair_value = current_price * quantity
+
+        elif asset_type == AssetClass.FUTURES.value:
+            futures_price = to_decimal(
+                market.get("futures_price") if market.get("futures_price") is not None else market.get("price")
+            )
+            if futures_price is None:
+                return None
+            current_price = futures_price
+            multiplier = futures_multiplier(trade, market)
+            fair_value = current_price * multiplier * quantity
+
+        elif asset_type == AssetClass.OPTION.value:
+            spot = to_decimal(market.get("spot"))
+            volatility = to_decimal(market.get("volatility"))
+            terms = terms_from_metadata(trade.asset_class, trade.metadata_payload)
+            if spot is None or volatility is None or not isinstance(terms, OptionTerms):
+                logging.warning(
+                    "Skipping OPTION trade %s: missing inputs "
+                    "(spot/volatility from tick, strike/maturity/right from metadata)",
+                    trade.trade_id,
+                )
+                return None
+            current_price = self._option_premium(terms, spot, volatility)
+            if current_price is None:
+                return None
+            fair_value = current_price * quantity
+
+        else:
+            return None
+
+        return self._mark(trade, asset_type, current_price, fair_value, multiplier)
+
+    def price_trade(self, tick, trade, asset_type):
+        """Keep the historical call shape. ``price`` is the shared pricer method."""
+        market = dict(tick)
+        market["asset_type"] = asset_type
+        return self.price(trade, market)
 
     def recalculate(self, tick):
         """Route a spot tick. Curve ticks are priced by update_curve_and_reprice_irs."""
@@ -177,7 +176,7 @@ class SimulatorPricing:
             try:
                 self.price_trade(tick, trade, asset_type)
             except Exception as exc:
-                logging.error(f"Error pricing trade {trade.trade_id}: {exc}")
+                logging.error("Error pricing trade %s: %s", trade.trade_id, exc)
 
 
-simulator_pricing = SimulatorPricing()
+simulator_pricing: Pricer[dict] = SimulatorPricing()

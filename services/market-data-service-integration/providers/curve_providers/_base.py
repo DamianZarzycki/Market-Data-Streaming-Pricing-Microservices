@@ -54,4 +54,11 @@ class CurveProviderBase:
 
     @staticmethod
     def percent_to_decimal(value) -> float:
-        return round(float(value) / 100.0, 6)
+        from decimal import Decimal
+
+        from shared.trading_shared.money import PRICE_Q, json_number, quantize, to_decimal
+
+        parsed = to_decimal(value)
+        if parsed is None:
+            raise ValueError(f"percent is not numeric: {value!r}")
+        return json_number(quantize(parsed / Decimal(100), PRICE_Q))

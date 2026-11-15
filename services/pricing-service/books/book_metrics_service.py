@@ -23,8 +23,10 @@ import logging
 import threading
 from collections import defaultdict, deque
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from shared.trading_shared.env import env_int
+from shared.trading_shared.money import METRIC_Q, json_number, quantize, to_decimal
 
 # Rolling window length (number of aligned observations). Configurable so the
 # assignment's "e.g. last 100 observations" can be tuned without a code change.
@@ -47,16 +49,17 @@ last_benchmark_level = {"value": None}
 metrics_store = {}
 
 
-def mean(values):
-    return sum(values) / len(values)
+def mean(values: list[Decimal]) -> Decimal:
+    return sum(values, Decimal(0)) / Decimal(len(values))
 
 
-def covariance(xs, ys, mean_x, mean_y):
-    return sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)) / len(xs)
+def covariance(xs, ys, mean_x: Decimal, mean_y: Decimal) -> Decimal:
+    paired = sum(((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys)), Decimal(0))
+    return paired / Decimal(len(xs))
 
 
-def variance(values, mean_value):
-    return sum((v - mean_value) ** 2 for v in values) / len(values)
+def variance(values, mean_value: Decimal) -> Decimal:
+    return sum(((value - mean_value) ** 2 for value in values), Decimal(0)) / Decimal(len(values))
 
 
 def snapshot_book_values():
@@ -67,16 +70,16 @@ def snapshot_book_values():
     """
     import calculation_service
 
-    totals = defaultdict(lambda: defaultdict(float))
+    totals = defaultdict(lambda: defaultdict(lambda: Decimal(0)))
     valuations = calculation_service.valuation_state.mark_snapshot()
 
     for valuation in valuations:
         book_id = valuation.get("book_id")
-        fair_value = valuation.get("fair_value")
+        fair_value = to_decimal(valuation.get("fair_value"))
         if book_id is None or fair_value is None:
             continue
         currency = valuation.get("currency") or ""
-        totals[book_id][currency] += float(fair_value)
+        totals[book_id][currency] += fair_value
 
     chosen = {}
     for book_id, by_currency in totals.items():
@@ -103,12 +106,12 @@ def compute_metrics(book_id, pairs, currency):
 
     return {
         "book_id": book_id,
-        "alpha": round(alpha, 8) if alpha is not None else None,
-        "beta": round(beta, 8) if beta is not None else None,
+        "alpha": quantize(alpha, METRIC_Q) if alpha is not None else None,
+        "beta": quantize(beta, METRIC_Q) if beta is not None else None,
         "observations": len(pairs),
         "window": WINDOW,
-        "avg_book_return": round(mean_book, 8),
-        "avg_benchmark_return": round(mean_benchmark, 8),
+        "avg_book_return": quantize(mean_book, METRIC_Q),
+        "avg_benchmark_return": quantize(mean_benchmark, METRIC_Q),
         "benchmark_symbol": "MARKET_INDEX",
         "currency": currency,
         "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -121,7 +124,7 @@ def extract_benchmark_level(tick):
     if index_level is None:
         logging.warning(f"Benchmark tick without a level, skipping: {tick}")
         return None
-    return float(index_level)
+    return to_decimal(index_level)
 
 
 def simple_return(current_value, previous_value):
@@ -209,15 +212,25 @@ def prune_books(book_ids):
                 book_returns.pop(book_id, None)
 
 
+def _wire_value(value):
+    if isinstance(value, Decimal):
+        return json_number(value)
+    return value
+
+
+def _wire_metrics(metrics: dict) -> dict:
+    return {key: _wire_value(value) for key, value in metrics.items()}
+
+
 def get_all_metrics():
     with book_metrics_cache_lock:
-        return {book_id: dict(metrics) for book_id, metrics in metrics_store.items()}
+        return {book_id: _wire_metrics(metrics) for book_id, metrics in metrics_store.items()}
 
 
 def get_metrics_for_book(book_id):
     with book_metrics_cache_lock:
         metrics = metrics_store.get(book_id)
-        return dict(metrics) if metrics is not None else None
+        return _wire_metrics(metrics) if metrics is not None else None
 
 
 def require_metrics(book_id):

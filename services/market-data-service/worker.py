@@ -21,6 +21,7 @@ from shared.trading_shared.enums import (
     SnapshotType,
 )
 from shared.trading_shared.models import MarketDataCurve, MarketDataSnapshot, MarketDataSpotPrice
+from shared.trading_shared.money import to_decimal
 
 # Each entry is a dict: {id, queue, ip, user_agent, origin, connected_at, messages_sent}
 subscribers = []
@@ -375,22 +376,22 @@ async def db_worker():
                     )
 
                     if asset_type == AssetClass.EQUITY.value:
-                        record.bid = data.get("bid")
-                        record.ask = data.get("ask")
-                        record.last = data.get("last")
+                        record.bid = to_decimal(data.get("bid"))
+                        record.ask = to_decimal(data.get("ask"))
+                        record.last = to_decimal(data.get("last"))
                     elif asset_type == AssetClass.FX.value:
-                        record.spot = data.get("spot")
+                        record.spot = to_decimal(data.get("spot"))
                     elif asset_type == AssetClass.BOND.value:
-                        record.last = data.get("yield")
+                        record.last = to_decimal(data.get("yield"))
                     elif asset_type == AssetClass.OPTION.value:
-                        record.spot = data.get("spot")
+                        record.spot = to_decimal(data.get("spot"))
                         # volatility siedzi w raw_payload; kolumna spot/last nie ma pola vol
                     elif asset_type == AssetClass.BENCHMARK.value:
-                        record.spot = data.get("spot")
-                        record.last = data.get("last")
+                        record.spot = to_decimal(data.get("spot"))
+                        record.last = to_decimal(data.get("last"))
                     elif asset_type == AssetClass.IRS.value:
                         # Contract params live in raw_payload; persist fixed_rate as last for visibility.
-                        record.last = data.get("fixed_rate")
+                        record.last = to_decimal(data.get("fixed_rate"))
 
                     buffer.append(record)
 

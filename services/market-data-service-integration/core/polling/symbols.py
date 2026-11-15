@@ -1,7 +1,9 @@
 import logging
+from decimal import Decimal
 
 from core.polling.env import DEFAULT_POLL_SYMBOL
 from shared.trading_shared.env import env_str
+from shared.trading_shared.money import json_number, to_decimal
 
 DEFAULT_FX_SYMBOLS = "EURUSD,GBPUSD,USDJPY"
 DEFAULT_BOND_SYMBOLS = "USD_5Y,USD_10Y,EUR_10Y"
@@ -22,7 +24,7 @@ def parse_symbol_list(symbols_raw: str) -> list[str]:
 
 
 class FuturesContract:
-    def __init__(self, symbol: str, underlying: str, multiplier: float):
+    def __init__(self, symbol: str, underlying: str, multiplier: Decimal):
         self.symbol = symbol
         self.underlying = underlying
         self.multiplier = multiplier
@@ -42,12 +44,8 @@ def read_futures_contracts() -> list[FuturesContract]:
         symbol, underlying, multiplier_raw = parts
         if not symbol or not underlying or symbol in seen:
             continue
-        try:
-            multiplier = float(multiplier_raw)
-        except ValueError:
-            logging.warning("Skipping futures contract %r", token.strip())
-            continue
-        if multiplier <= 0:
+        multiplier = to_decimal(multiplier_raw)
+        if multiplier is None or multiplier <= 0:
             logging.warning("Skipping futures contract %r", token.strip())
             continue
         seen.add(symbol)
@@ -98,7 +96,7 @@ def symbol_catalog() -> dict:
         "FUTURES_CONTRACTS": {
             contract.symbol: {
                 "underlying": contract.underlying,
-                "multiplier": contract.multiplier,
+                "multiplier": json_number(contract.multiplier),
             }
             for contract in contracts
         },
@@ -130,7 +128,7 @@ def futures_quotes_for_equity(quote: dict) -> list[dict]:
         raw = cloned.get("raw_payload")
         raw_payload = dict(raw) if isinstance(raw, dict) else {}
         raw_payload["underlying_symbol"] = contract.underlying
-        raw_payload["contract_multiplier"] = contract.multiplier
+        raw_payload["contract_multiplier"] = json_number(contract.multiplier)
         cloned["raw_payload"] = raw_payload
         mirrored.append(cloned)
     return mirrored

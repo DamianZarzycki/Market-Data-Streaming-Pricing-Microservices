@@ -1,6 +1,7 @@
 import asyncio
 import sys
 import uuid
+from decimal import Decimal
 
 import pytest
 
@@ -217,11 +218,11 @@ def test_db_worker_maps_spots_skips_curves_and_flushes(market, monkeypatch):
     assert db.commits == 1
     by_symbol = {record.symbol: record for record in db.records}
     assert set(by_symbol) == {"ACME", "EURUSD", "US10Y"}
-    assert by_symbol["ACME"].bid == 9
-    assert by_symbol["ACME"].ask == 11
-    assert by_symbol["ACME"].last == 10
-    assert by_symbol["EURUSD"].spot == 1.08
-    assert by_symbol["US10Y"].last == 0.04
+    assert by_symbol["ACME"].bid == Decimal("9")
+    assert by_symbol["ACME"].ask == Decimal("11")
+    assert by_symbol["ACME"].last == Decimal("10")
+    assert by_symbol["EURUSD"].spot == Decimal("1.08")
+    assert by_symbol["US10Y"].last == Decimal("0.04")
 
 
 def test_db_worker_clears_the_buffer_when_the_write_fails(market, monkeypatch):

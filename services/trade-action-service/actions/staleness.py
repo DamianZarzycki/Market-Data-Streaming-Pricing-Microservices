@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from enum import Enum
+from enum import StrEnum
 
 from shared.trading_shared.db import AsyncDBSessionManager
 from shared.trading_shared.env import env_int
@@ -9,7 +9,7 @@ from shared.trading_shared.market_data import max_quote_age_seconds
 MAX_CLOCK_SKEW_SECONDS = env_int("TRADE_ACTION_MAX_CLOCK_SKEW_SECONDS", 5, minimum=0)
 
 
-class QuoteStaleness(Enum):
+class QuoteStaleness(StrEnum):
     """Why a provider quote was (or wasn't) accepted as fresh."""
 
     FRESH = "fresh"
