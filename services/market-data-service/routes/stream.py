@@ -22,6 +22,7 @@ def register(app: FastAPI) -> None:
     )
     async def stream():
         subscriber = worker.subscribe()
+        await worker.note_subscriber_connected(subscriber)
         return StreamingResponse(
             worker.iter_subscriber(subscriber),
             media_type="text/event-stream",

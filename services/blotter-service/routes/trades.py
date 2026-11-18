@@ -1,11 +1,12 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Path, Query, Response, status
+from fastapi import Depends, FastAPI, Path, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.errors import TRADE_NOT_FOUND, ApiError
 from api.schemas import (
+    AuditLogListResponse,
     TradeDetailResponse,
     TradeListQuery,
     TradeListResponse,
@@ -76,7 +77,17 @@ def register(app: FastAPI) -> None:
             }
         )
 
-    # The contract is an empty body, not JSON null. This route does not read audit_logs.
-    @app.get("/trades/{trade_id}/audit-logs", status_code=status.HTTP_200_OK)
-    async def trade_audit_logs(trade_id: Annotated[UUID, Path()]) -> Response:
-        return Response(status_code=status.HTTP_200_OK)
+    # Async handler: awaits the audit_logs SELECT. A trade with no rows is an empty list.
+    @app.get(
+        "/trades/{trade_id}/audit-logs",
+        response_model=AuditLogListResponse,
+        response_model_exclude_unset=True,
+        status_code=status.HTTP_200_OK,
+    )
+    async def trade_audit_logs(
+        trade_id: Annotated[UUID, Path()],
+        db: AsyncSession = Depends(get_async_db),
+    ) -> AuditLogListResponse:
+        return AuditLogListResponse.model_validate(
+            {"audit_logs": await trades_service.fetch_trade_audit_logs(db, str(trade_id))}
+        )

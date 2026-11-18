@@ -11,8 +11,9 @@ import calculation_service
 import valuation_service
 from shared.trading_shared.audit import AuditLogger
 from shared.trading_shared.db import AsyncDBSessionManager
-from shared.trading_shared.enums import AssetClass, ConnectionStatus, EventType
+from shared.trading_shared.enums import AssetClass, ConnectionStatus, EntityType, EventType
 from shared.trading_shared.env import env, env_float, env_int
+from shared.trading_shared.redact import redact_secrets
 
 stats_lock = threading.Lock()
 audit_logger = AuditLogger("pricing-service")
@@ -39,6 +40,9 @@ FLUSH_RETRY_SECONDS = env_float("PRICING_FLUSH_RETRY_SECONDS", 0.5, minimum=0.0)
 POLL_INTERVAL_SECONDS = env_float("PRICING_POLL_INTERVAL_SECONDS", 5.0, minimum=0.1)
 
 http_client: httpx2.AsyncClient | None = None
+# One audit per trade and reason until a later pass prices it. A missing quote
+# must not write a row on every poll.
+_pricing_gaps: set[tuple[str, str]] = set()
 
 
 def open_http() -> None:
@@ -237,6 +241,31 @@ async def _fetch_provider_quote(provider, symbol):
         return None
 
 
+def _clear_pricing_gap(trade_id) -> None:
+    trade_key = str(trade_id)
+    stale = {key for key in _pricing_gaps if key[0] == trade_key}
+    _pricing_gaps.difference_update(stale)
+
+
+async def _audit_pricing_gap(trade, reason: str, message: str) -> None:
+    key = (str(trade.trade_id), reason)
+    if key in _pricing_gaps:
+        return
+    _pricing_gaps.add(key)
+    await audit_logger.aerror(
+        EventType.DB_ERROR,
+        redact_secrets(message),
+        entity_type=EntityType.VALUATION.value,
+        entity_id=str(trade.trade_id),
+        payload={
+            "reason": reason,
+            "symbol": trade.symbol,
+            "provider": trade.market_data_provider,
+            "asset_class": trade.asset_class,
+        },
+    )
+
+
 # Async task: awaits provider quote GETs, then asyncio.sleep until the next pass.
 async def provider_pricing_worker():
     """Reprice active trades opened against a real provider.
@@ -266,14 +295,40 @@ async def provider_pricing_worker():
                 if quote_body is not None and not quote_body.get("error"):
                     quotes_by_pair[pair] = quote_body
 
+            active_ids = {str(trade.trade_id) for trade in provider_trades}
+            stale = {key for key in _pricing_gaps if key[0] not in active_ids}
+            _pricing_gaps.difference_update(stale)
+
             for trade in provider_trades:
                 quote_body = quotes_by_pair.get((trade.market_data_provider, trade.symbol))
                 if quote_body is None:
+                    await _audit_pricing_gap(
+                        trade,
+                        "missing_provider_quote",
+                        (
+                            f"No provider quote to price {trade.symbol} "
+                            f"from {trade.market_data_provider}"
+                        ),
+                    )
                     continue
                 try:
-                    calculation_service.quote_pricing.price(trade, quote_body)
+                    priced = calculation_service.quote_pricing.price(trade, quote_body)
                 except Exception as exc:
                     logging.error(f"Error pricing provider trade {trade.trade_id}: {exc}")
+                    await _audit_pricing_gap(
+                        trade,
+                        "pricing_error",
+                        f"Failed to price {trade.symbol}: {exc}",
+                    )
+                    continue
+                if priced is None:
+                    await _audit_pricing_gap(
+                        trade,
+                        "unusable_price",
+                        f"Provider quote for {trade.symbol} has no usable price",
+                    )
+                    continue
+                _clear_pricing_gap(trade.trade_id)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -330,6 +385,23 @@ async def _flush_valuations(batch) -> int | None:
     return None
 
 
+async def _audit_valuation_flush_failure(batch) -> None:
+    trade_ids = []
+    for item in batch:
+        trade_id = item.get("trade_id")
+        if trade_id is None:
+            continue
+        trade_key = str(trade_id)
+        if trade_key not in trade_ids:
+            trade_ids.append(trade_key)
+    await audit_logger.aerror(
+        EventType.DB_ERROR,
+        f"Failed to flush {len(trade_ids)} valuations after {VALUATION_FLUSH_ATTEMPTS} attempts",
+        entity_type=EntityType.VALUATION.value,
+        payload={"trade_ids": trade_ids[:50], "count": len(trade_ids)},
+    )
+
+
 # Async task: awaits trade_valuation_queue.get, then AsyncSession.commit.
 async def valuation_worker():
     while True:
@@ -348,3 +420,5 @@ async def valuation_worker():
             calculation_service.valuation_state.trade_valuation_queue.task_done()
         if saved:
             logging.info(f"Saved {saved} valuations to DB")
+        elif saved is None:
+            await _audit_valuation_flush_failure(batch)

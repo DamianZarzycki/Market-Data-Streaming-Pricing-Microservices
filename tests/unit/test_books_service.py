@@ -15,6 +15,7 @@ sys.path.insert(0, str(BACKEND))
 
 from service_loader import load_service
 from shared.trading_shared.enums import EventType
+from shared.trading_shared.models import Book
 from shared.trading_shared.http_errors import MAX_BODY_BYTES, MaxBodySizeMiddleware
 
 
@@ -190,7 +191,7 @@ def test_non_uuid_book_id_is_400():
 
 def test_asset_class_change_does_not_count_trades():
     manager = _manager()
-    book = MagicMock()
+    book = Book(name="Equity", expected_asset_class="EQUITY", description="desk", is_active=True)
     db = AsyncMock()
     found = MagicMock()
     found.scalars.return_value.first.return_value = book
@@ -208,6 +209,11 @@ def test_asset_class_change_does_not_count_trades():
     db.flush.assert_called_once()
     assert append.call_args.args[0] is db
     assert append.call_args.args[1] is EventType.DB_UPDATE
+    payload = append.call_args.kwargs["payload"]
+    assert payload["before"]["expected_asset_class"] == "EQUITY"
+    assert payload["after"]["expected_asset_class"] == "FX"
+    assert payload["after"]["updated_by"] == "API"
+    assert payload["before"]["name"] == "Equity"
 
 
 def test_create_stages_db_create_on_the_request_session():
@@ -225,7 +231,11 @@ def test_create_stages_db_create_on_the_request_session():
     db.flush.assert_called_once()
     assert append.call_args.args[0] is db
     assert append.call_args.args[1] is EventType.DB_CREATE
-    assert append.call_args.kwargs["payload"]["performed_by"] == "API"
+    after = append.call_args.kwargs["payload"]["after"]
+    assert "before" not in append.call_args.kwargs["payload"]
+    assert after[0]["name"] == "Equity"
+    assert after[0]["expected_asset_class"] == "EQUITY"
+    assert after[0]["created_by"] == "API"
 
 
 def test_duplicate_name_in_batch_commits_only_the_reject_audit():
@@ -284,7 +294,7 @@ def test_delete_with_active_trades_commits_only_the_reject_audit():
 
 def test_delete_stages_db_delete_on_the_request_session():
     manager = _manager()
-    book = MagicMock()
+    book = Book(name="Equity", expected_asset_class="EQUITY", is_active=True)
     db = AsyncMock()
     found = MagicMock()
     found.scalars.return_value.first.return_value = book
@@ -299,6 +309,10 @@ def test_delete_stages_db_delete_on_the_request_session():
     db.commit.assert_not_called()
     assert append.call_args.args[0] is db
     assert append.call_args.args[1] is EventType.DB_DELETE
+    payload = append.call_args.kwargs["payload"]
+    assert payload["before"]["is_active"] is True
+    assert payload["before"]["name"] == "Equity"
+    assert "after" not in payload
 
 
 def test_create_failure_rolls_back_and_audits_db_error_on_its_own_session():

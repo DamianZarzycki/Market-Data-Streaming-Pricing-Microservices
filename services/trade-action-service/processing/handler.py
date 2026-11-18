@@ -5,7 +5,7 @@ from shared.trading_shared.db import AsyncDBSessionManager
 from processing.close_trade import ClosedTrade, close_trade
 from processing.open_trade import OpenedTrade, open_trade
 from shared.trading_shared.audit import append_audit
-from shared.trading_shared.money import json_number, to_decimal
+from shared.trading_shared.serialization import object_snapshot
 from shared.trading_shared.enums import (
     ActionType,
     EntityType,
@@ -28,24 +28,8 @@ def _stage(db, event_type, severity, message, **kwargs) -> None:
     )
 
 
-def _processing_audit(db, action_type, client_request_id) -> None:
-    _stage(
-        db,
-        EventType.DB_CREATE,
-        Severity.INFO,
-        f"Processing trade action: {action_type} for client_request_id: {client_request_id}",
-        entity_type=EntityType.TRADE.value,
-        correlation_id=client_request_id,
-        payload={"action_type": action_type, "client_request_id": client_request_id},
-    )
-
-
 async def _finish_open(db, opened: OpenedTrade, client_request_id, enqueued_at) -> None:
-    # The row lock is released on this commit. The audit below joins the same
-    # session, so the follow-up row does not check out a second connection.
-    await db.commit()
-    trade_values = opened.trade_values
-    stamped = trade_values.get("reference_price_timestamp")
+    # Insert: the audit is the inserted row, committed with it. There is no before image.
     _stage(
         db,
         EventType.DB_CREATE,
@@ -54,15 +38,7 @@ async def _finish_open(db, opened: OpenedTrade, client_request_id, enqueued_at) 
         entity_type=EntityType.TRADE.value,
         entity_id=str(opened.trade_id),
         correlation_id=client_request_id,
-        payload={
-            "book_id": opened.book_id,
-            "symbol": opened.symbol,
-            "asset_class": opened.asset_class,
-            "source": trade_values.get("source"),
-            "market_data_provider": trade_values.get("market_data_provider"),
-            "reference_price": trade_values.get("reference_price"),
-            "reference_price_timestamp": stamped.isoformat() if stamped else None,
-        },
+        payload={"after": object_snapshot(opened.trade_values)},
     )
     await db.commit()
     metrics.record_processed(
@@ -74,13 +50,8 @@ async def _finish_open(db, opened: OpenedTrade, client_request_id, enqueued_at) 
     )
 
 
-async def _finish_close(db, data, closed: ClosedTrade, client_request_id, enqueued_at) -> None:
-    await db.commit()
-    trade = closed.trade
-    reference = None
-    if trade is not None and trade.reference_price is not None:
-        parsed = to_decimal(trade.reference_price)
-        reference = json_number(parsed) if parsed is not None else None
+async def _finish_close(db, closed: ClosedTrade, client_request_id, enqueued_at) -> None:
+    # Update of an existing trade: the row as it was, then the same row after the close.
     _stage(
         db,
         EventType.DB_CLOSE,
@@ -89,13 +60,7 @@ async def _finish_close(db, data, closed: ClosedTrade, client_request_id, enqueu
         entity_type=EntityType.TRADE.value,
         entity_id=str(closed.trade_id),
         correlation_id=client_request_id,
-        payload={
-            "close_price": data.get("close_price"),
-            "realized_pnl": closed.realized_pnl,
-            "source": trade.source if trade else None,
-            "market_data_provider": trade.market_data_provider if trade else None,
-            "reference_price": reference,
-        },
+        payload={"before": closed.before, "after": object_snapshot(closed.trade)},
     )
     await db.commit()
     metrics.record_processed(
@@ -139,7 +104,6 @@ async def trade_action_handler(data: dict) -> None:
 
     async with AsyncDBSessionManager() as db:
         try:
-            _processing_audit(db, action_type, client_request_id)
             if action_type == ActionType.OPEN_TRADE.value:
                 opened = await open_trade(
                     db,
@@ -164,8 +128,20 @@ async def trade_action_handler(data: dict) -> None:
                 )
                 if closed is None:
                     return
-                await _finish_close(db, data, closed, client_request_id, enqueued_at)
+                await _finish_close(db, closed, client_request_id, enqueued_at)
                 return
+            logging.error("Unsupported action_type: %s", action_type)
+            await db.rollback()
+            _stage(
+                db,
+                EventType.DB_REJECT,
+                Severity.WARNING,
+                f"Trade action rejected: unsupported action_type {action_type}",
+                entity_type=EntityType.TRADE.value,
+                correlation_id=client_request_id,
+                payload={"action_type": action_type, "client_request_id": client_request_id},
+            )
+            await db.commit()
             metrics.record_error(
                 action_type,
                 client_request_id,

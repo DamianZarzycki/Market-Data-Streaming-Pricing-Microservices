@@ -292,7 +292,7 @@ def test_batch_keeps_accepted_items_when_one_item_is_bad():
         "Item 2: payload must be an object",
     ]
     assert worker_mod.trade_queue.qsize() == 2
-    audit.assert_not_awaited()
+    assert audit.await_count == 2
 
 
 def test_batch_of_only_invalid_items_is_still_202():

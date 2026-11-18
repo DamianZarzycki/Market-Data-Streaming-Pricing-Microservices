@@ -3,9 +3,14 @@ import logging
 import threading
 from datetime import datetime, timezone
 
+from shared.trading_shared.audit import AuditLogger
 from shared.trading_shared.db import AsyncDBSessionManager
+from shared.trading_shared.enums import EntityType, EventType
 from shared.trading_shared.env import env_float, env_int
 from shared.trading_shared.models import MarketDataCurve, MarketDataSnapshot
+from shared.trading_shared.serialization import object_snapshot
+
+audit_logger = AuditLogger("market-data-service-integration")
 
 
 def parse_curve_as_of_time(as_of_time_value: object) -> datetime | None:
@@ -63,16 +68,16 @@ class CurvePersistenceWorker:
         self._persisted_total = 0
         self._persist_error_total = 0
 
-    def enqueue_many(self, curve_payloads: list[dict]) -> tuple[int, int]:
+    def enqueue_many(self, curve_payloads: list[dict]) -> tuple[int, list[dict]]:
         """put_nowait does not wait, so a full queue drops the curve instead of blocking."""
         enqueued_count = 0
-        dropped_count = 0
+        dropped: list[dict] = []
         for curve_payload in curve_payloads:
             try:
                 self._persist_queue.put_nowait(curve_payload)
                 enqueued_count += 1
             except asyncio.QueueFull:
-                dropped_count += 1
+                dropped.append(curve_payload)
                 logging.error(
                     "Curve queue full (size=%s max=%s): dropping provider=%s curve=%s",
                     self._persist_queue.qsize(),
@@ -80,7 +85,17 @@ class CurvePersistenceWorker:
                     curve_payload.get("provider"),
                     curve_payload.get("curve_name"),
                 )
-        return enqueued_count, dropped_count
+        return enqueued_count, dropped
+
+    async def audit_queue_drops(self, dropped: list[dict]) -> None:
+        if not dropped:
+            return
+        await audit_logger.aerror(
+            EventType.DB_ERROR,
+            f"Curve queue full: dropped {len(dropped)} curve payload(s)",
+            entity_type=EntityType.MARKET_DATA.value,
+            payload={"curves": [object_snapshot(item, drop=("raw_payload",)) for item in dropped]},
+        )
 
     def queue_size(self) -> int:
         return self._persist_queue.qsize()
@@ -122,23 +137,27 @@ class CurvePersistenceWorker:
     async def _flush_curve_payload_batch(self, curve_payload_batch: list[dict]) -> None:
         if not curve_payload_batch:
             return
-        curve_records = [
-            curve_record
-            for curve_record in (
-                self._to_curve_record(curve_payload)
-                for curve_payload in curve_payload_batch
-            )
-            if curve_record is not None
-        ]
-        dropped_payload_count = len(curve_payload_batch) - len(curve_records)
-        curve_payload_batch.clear()
+        valid_payloads: list[dict] = []
+        invalid: list[dict] = []
+        curve_records: list[MarketDataCurve] = []
+        for curve_payload in curve_payload_batch:
+            curve_record = self._to_curve_record(curve_payload)
+            if curve_record is None:
+                invalid.append(object_snapshot(curve_payload, drop=("raw_payload",)))
+                continue
+            valid_payloads.append(curve_payload)
+            curve_records.append(curve_record)
 
-        if dropped_payload_count > 0:
-            logging.error(
-                "Dropped %s invalid curve payload(s) before DB persist",
-                dropped_payload_count,
+        if invalid:
+            logging.error("Dropped %s invalid curve payload(s) before DB persist", len(invalid))
+            await audit_logger.aerror(
+                EventType.DB_ERROR,
+                f"Dropped {len(invalid)} invalid curve payload(s) before DB persist",
+                entity_type=EntityType.MARKET_DATA.value,
+                payload={"curves": invalid},
             )
         if not curve_records:
+            curve_payload_batch.clear()
             return
 
         snapshot_records = [
@@ -157,6 +176,9 @@ class CurvePersistenceWorker:
             )
             for curve_record in curve_records
         ]
+        written = [
+            object_snapshot(curve_record, drop=("raw_payload",)) for curve_record in curve_records
+        ]
 
         try:
             async with AsyncDBSessionManager() as db:
@@ -164,15 +186,31 @@ class CurvePersistenceWorker:
                 for snapshot_record in snapshot_records:
                     db.market_data_snapshots.add(snapshot_record)
                 await db.commit()
+            curve_payload_batch.clear()
             with self._metrics_lock:
                 self._persisted_total += len(curve_records)
             logging.info("Persisted %s curve record(s) to DB", len(curve_records))
+            await audit_logger.ainfo(
+                EventType.DB_CREATE,
+                f"Persisted {len(curve_records)} curve record(s)",
+                entity_type=EntityType.MARKET_DATA.value,
+                payload={"after": written},
+            )
         except Exception:
+            # Keep the valid payloads. The next flush retries them.
+            curve_payload_batch.clear()
+            curve_payload_batch.extend(valid_payloads)
             with self._metrics_lock:
                 self._persist_error_total += len(curve_records)
             logging.exception(
-                "Failed to persist curve batch of %s record(s); dropping batch",
+                "Failed to persist curve batch of %s record(s); will retry",
                 len(curve_records),
+            )
+            await audit_logger.aerror(
+                EventType.DB_ERROR,
+                f"Failed to persist curve batch of {len(curve_records)} record(s)",
+                entity_type=EntityType.MARKET_DATA.value,
+                payload={"curves": written},
             )
 
     def _to_curve_record(self, curve_payload: dict) -> MarketDataCurve | None:

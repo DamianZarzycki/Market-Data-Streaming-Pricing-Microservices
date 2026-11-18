@@ -43,13 +43,23 @@ def _instrument(**overrides):
     return SimpleNamespace(**fields)
 
 
-def _open_db(instrument, inserted):
+BOOK_ID = "22222222-2222-2222-2222-222222222222"
+
+
+def _open_db(instrument, inserted, *, expected_asset_class=None):
     db = MagicMock()
     db.instruments.get_by_symbol_async = AsyncMock(return_value=instrument)
     db.instruments.add = MagicMock()
-    result = MagicMock()
-    result.first.return_value = inserted
-    db.execute = AsyncMock(return_value=result)
+    book = SimpleNamespace(
+        book_id=BOOK_ID,
+        expected_asset_class=expected_asset_class or instrument.asset_class,
+        is_active=True,
+    )
+    book_result = MagicMock()
+    book_result.scalars.return_value.first.return_value = book
+    insert_result = MagicMock()
+    insert_result.first.return_value = inserted
+    db.execute = AsyncMock(side_effect=[book_result, insert_result])
     db.flush = AsyncMock()
     db.commit = AsyncMock()
     db.rollback = AsyncMock()
@@ -156,6 +166,7 @@ def test_open_duplicate_uses_the_conflict_clause_not_a_select():
         "client_request_id": "c1",
         "symbol": "AAPL",
         "asset_class": "EQUITY",
+        "book_id": BOOK_ID,
         "trade_price": 10,
         "source": "trading_ticket",
         "reference_price_timestamp": "2024-05-06T07:08:09Z",
@@ -185,6 +196,7 @@ def test_open_keeps_ticket_source_and_parsed_timestamp_until_commit():
         "client_request_id": "c1",
         "symbol": "AAPL",
         "asset_class": "EQUITY",
+        "book_id": BOOK_ID,
         "trade_price": 10,
         "source": "trading_ticket",
         "reference_price_timestamp": "not-a-date",
@@ -214,6 +226,7 @@ def test_futures_open_stores_the_multiplier_on_the_instrument():
         "client_request_id": "c1",
         "symbol": "ES",
         "asset_class": "FUTURES",
+        "book_id": BOOK_ID,
         "trade_price": "10",
         "contract_multiplier": "50",
         "underlying_symbol": "SPY",
@@ -241,6 +254,7 @@ def test_futures_open_without_a_multiplier_is_counted_as_an_error():
         "client_request_id": "c1",
         "symbol": "ES",
         "asset_class": "FUTURES",
+        "book_id": BOOK_ID,
         "trade_price": 10,
     }
     with patch.object(mods.metrics, "record_error") as record_error:
@@ -256,6 +270,38 @@ def test_futures_open_without_a_multiplier_is_counted_as_an_error():
         )
     assert opened is None
     assert "FUTURES" in record_error.call_args[0][3]
+    db.rollback.assert_awaited()
+    db.commit.assert_awaited_once()
+    assert db.session.add.call_args.args[0].event_type == "DB_REJECT"
+
+
+def test_open_rejects_when_the_book_expects_another_asset_class():
+    mods = _loaded()
+    db = _open_db(_instrument(), (uuid4(),), expected_asset_class="FX")
+    data = {
+        "action_type": "OPEN_TRADE",
+        "client_request_id": "c1",
+        "symbol": "AAPL",
+        "asset_class": "EQUITY",
+        "book_id": BOOK_ID,
+        "trade_price": 10,
+    }
+    with patch.object(mods.metrics, "record_error") as record_error:
+        opened = asyncio.run(
+            mods.open_trade.open_trade(
+                db,
+                data,
+                action_type="OPEN_TRADE",
+                client_request_id="c1",
+                symbol="AAPL",
+                enqueued_at=1.0,
+            )
+        )
+    assert opened is None
+    assert "expected_asset_class" in record_error.call_args[0][3]
+    entry = db.session.add.call_args.args[0]
+    assert entry.event_type == "DB_REJECT"
+    assert entry.payload["expected_asset_class"] == "FX"
     db.commit.assert_awaited_once()
 
 
