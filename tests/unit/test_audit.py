@@ -33,6 +33,8 @@ def test_trade_and_audit_indexes_are_declared():
     audit_indexes = {index.name for index in AuditLog.__table__.indexes}
     assert "ix_trades_book_id_status" in trade_indexes
     assert "ix_audit_logs_created_at" in audit_indexes
+    assert "ix_audit_logs_entity" in audit_indexes
+    assert "ix_audit_logs_correlation_id" in audit_indexes
 
 
 def test_audit_index_migration_merges_the_two_heads():
