@@ -18,9 +18,11 @@ class TradeListQuery(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     book_id: str | None = None
+    client_request_id: str | None = None
     asset_class: str | None = None
     status: str | None = None
     symbol: str | None = None
+    source: str | None = None
     first_only: bool = False
     page: int = Field(default=1, ge=1)
     limit: int = Field(default=50, ge=1, le=200)
