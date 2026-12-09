@@ -112,12 +112,16 @@ async def fetch_trades(
     first_only,
     page,
     limit,
+    client_request_id=None,
+    source=None,
 ):
     rows = await TradeRepository(session).get_trades_async(
+        client_request_id=client_request_id,
         book_id=book_id,
         asset_class=asset_class,
         status=status,
         symbol=symbol,
+        source=source,
         first_only=first_only,
         page=page,
         limit=limit,
