@@ -1,0 +1,32 @@
+name: strategy-stream-itest
+
+services:
+  fake-market-data:
+    build: ./fake_market_data
+    ports:
+      - "18005:8005"
+    environment:
+      QUOTE_BASE_TIMESTAMP: ${QUOTE_BASE_TIMESTAMP:?QUOTE_BASE_TIMESTAMP is required}
+
+  strategy-service:
+    build: ../..
+    ports:
+      - "18009:8009"
+    volumes:
+      - ../../../../shared:/app/shared
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      DATABASE_URL: ${STRATEGY_IT_DATABASE_URL:?STRATEGY_IT_DATABASE_URL is required}
+      MARKET_DATA_INTEGRATION_URL: http://fake-market-data:8005
+      TRADE_ACTION_SERVICE_URL: http://trade-action-unused:8080
+      BLOTTER_SERVICE_URL: http://blotter-unused:8006
+      LOG_LEVEL: INFO
+      STRATEGY_BASE_RECONNECT_DELAY_SECONDS: "0"
+      STRATEGY_MAX_RECONNECT_DELAY_SECONDS: "1"
+      STRATEGY_BAR_INTERVAL_SECONDS: "0"
+      STRATEGY_STALE_AFTER_SECONDS: "86400"
+      STRATEGY_MISSING_AFTER_SECONDS: "172800"
+      STRATEGY_SIGNAL_HEARTBEAT_BARS: "0"
+    depends_on:
+      - fake-market-data

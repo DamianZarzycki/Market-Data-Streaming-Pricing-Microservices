@@ -1,0 +1,76 @@
+{
+  "trend": {
+    "sma_cross": {
+      "state_changes": 14,
+      "first_change_index": 49,
+      "first_long_index": 71,
+      "first_flat_index": 49,
+      "long_bars": 406
+    },
+    "ema_cross": {
+      "state_changes": 18,
+      "first_change_index": 25,
+      "first_long_index": 62,
+      "first_flat_index": 25,
+      "long_bars": 407
+    },
+    "donchian_breakout": {
+      "state_changes": 22,
+      "first_change_index": 20,
+      "first_long_index": 59,
+      "first_flat_index": 20,
+      "long_bars": 388
+    },
+    "bollinger_reversion": {
+      "state_changes": 19,
+      "first_change_index": 19,
+      "first_long_index": 36,
+      "first_flat_index": 19,
+      "long_bars": 186
+    },
+    "rsi_reversion": {
+      "state_changes": 13,
+      "first_change_index": 14,
+      "first_long_index": 18,
+      "first_flat_index": 14,
+      "long_bars": 129
+    }
+  },
+  "range": {
+    "sma_cross": {
+      "state_changes": 20,
+      "first_change_index": 49,
+      "first_long_index": 80,
+      "first_flat_index": 49,
+      "long_bars": 319
+    },
+    "ema_cross": {
+      "state_changes": 41,
+      "first_change_index": 25,
+      "first_long_index": 25,
+      "first_flat_index": 30,
+      "long_bars": 341
+    },
+    "donchian_breakout": {
+      "state_changes": 34,
+      "first_change_index": 20,
+      "first_long_index": 74,
+      "first_flat_index": 20,
+      "long_bars": 363
+    },
+    "bollinger_reversion": {
+      "state_changes": 25,
+      "first_change_index": 19,
+      "first_long_index": 121,
+      "first_flat_index": 19,
+      "long_bars": 122
+    },
+    "rsi_reversion": {
+      "state_changes": 7,
+      "first_change_index": 14,
+      "first_long_index": 221,
+      "first_flat_index": 14,
+      "long_bars": 46
+    }
+  }
+}
