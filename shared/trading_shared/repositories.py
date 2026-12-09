@@ -412,13 +412,21 @@ class MarketDataProviderQuoteRepository:
     def add(self, quote: MarketDataProviderQuote):
         self.db_session.add(quote)
 
+    def _latest_identity(self, provider, symbol):
+        """Match the stored provider and symbol ignoring case.
+
+        Quotes are stored as the provider sent them (`ALPHA_VANTAGE`). Strategy
+        signals and trade actions use the lowercase provider key.
+        """
+        return (
+            func.lower(MarketDataProviderQuote.provider) == str(provider).strip().lower(),
+            func.upper(MarketDataProviderQuote.symbol) == str(symbol).strip().upper(),
+        )
+
     def _latest_query(self, provider, symbol):
         return (
             self.db_session.query(MarketDataProviderQuote)
-            .filter(
-                MarketDataProviderQuote.provider == provider,
-                MarketDataProviderQuote.symbol == symbol,
-            )
+            .filter(*self._latest_identity(provider, symbol))
             .order_by(MarketDataProviderQuote.received_at.desc())
         )
 
@@ -459,10 +467,7 @@ class MarketDataProviderQuoteRepository:
     def _latest_statement(self, provider, symbol):
         return (
             select(MarketDataProviderQuote)
-            .where(
-                MarketDataProviderQuote.provider == provider,
-                MarketDataProviderQuote.symbol == symbol,
-            )
+            .where(*self._latest_identity(provider, symbol))
             .order_by(MarketDataProviderQuote.received_at.desc())
             .limit(1)
         )
@@ -569,15 +574,7 @@ class MarketDataProviderQuoteRepository:
 
     # Async read: awaits AsyncSession.execute. Sync services keep get_latest.
     async def get_latest_async(self, provider, symbol):
-        statement = (
-            select(MarketDataProviderQuote)
-            .where(
-                MarketDataProviderQuote.provider == provider,
-                MarketDataProviderQuote.symbol == symbol,
-            )
-            .order_by(MarketDataProviderQuote.received_at.desc())
-            .limit(1)
-        )
+        statement = self._latest_statement(provider, symbol)
         result = await self.db_session.execute(statement)
         return result.scalars().first()
 
