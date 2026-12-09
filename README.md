@@ -230,7 +230,7 @@ unusable. The trade is still priced against the selected provider.
 
 ### 12.4 Trade Action Service (create/close)
 
-`POST /trade-actions` (the ticket target) validates that the chosen provider has
+`SubmitTradeAction` (trade-generation forwards the ticket here) validates that the chosen provider has
 a **fresh** quote for the symbol before accepting (per-asset-class age windows,
 shared with pricing — see `shared/trading_shared/market_data.py`), then persists
 the trade with `market_data_provider`, `reference_price`,
@@ -408,7 +408,7 @@ Run these from `backend/`. `pytest` is the virtualenv module, not a command on `
 ```bash
 # Live counters. strategy-service must already be up on port 8009.
 # quote_to_signal ends when the signal is handed to SSE subscribers.
-# It does not include the HTTP call to trade-action-service.
+# It does not include the gRPC call to trade-action-service.
 curl -s http://127.0.0.1:8009/metrics
 
 # Indicator and strategy latency tables.

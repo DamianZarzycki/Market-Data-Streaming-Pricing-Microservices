@@ -1,14 +1,23 @@
 import logging
 
+import grpc
 import httpx
 
+from shared.trading_shared.grpc import trade_action_pb2, trade_action_pb2_grpc
+from shared.trading_shared.grpc.convert import (
+    accepted_to_dict,
+    batch_accepted_to_dict,
+    dict_to_trade_action,
+)
 from shared.trading_shared.http_errors import ApiError
-from shared.trading_shared.env import env, env_float, env_int
+from shared.trading_shared.env import env, env_float, env_int, env_str
 
 from .config import get_config
 from .lifecycle import pause_for_retry, record_send_failure
 
 _CLIENT: httpx.AsyncClient | None = None
+_CHANNEL: grpc.aio.Channel | None = None
+_STUB: trade_action_pb2_grpc.TradeActionServiceStub | None = None
 
 _BOOKS_URL = f"{env('BOOKS_SERVICE_URL').rstrip('/')}/books"
 _SYMBOLS_URL = f"{env('MARKET_DATA_SERVICE_URL').rstrip('/')}/symbols"
@@ -20,6 +29,7 @@ _INTEGRATION_SNAPSHOT_URL = (
     f"{env('MARKET_DATA_INTEGRATION_URL').rstrip('/')}/market-data/snapshot"
 )
 _TRADE_ACTION_URL = env("TRADE_ACTION_SERVICE_URL").rstrip("/")
+_GRPC_TARGET = env_str("TRADE_ACTION_GRPC_TARGET", "trade-action-service:8081")
 _PROVIDER_MODE_URL = f"{_TRADE_ACTION_URL}/provider-mode"
 _UNREACHABLE = "Failed to reach trade-action-service"
 
@@ -50,24 +60,37 @@ def _build_client() -> httpx.AsyncClient:
 
 
 async def open_http() -> None:
-    """Open the shared client. Lifespan calls this before serving requests."""
-    global _CLIENT
+    """Open the shared HTTP client and the trade-action gRPC channel."""
+    global _CLIENT, _CHANNEL, _STUB
     if _CLIENT is None or _CLIENT.is_closed:
         _CLIENT = _build_client()
+    if _CHANNEL is None:
+        _CHANNEL = grpc.aio.insecure_channel(_GRPC_TARGET)
+        _STUB = trade_action_pb2_grpc.TradeActionServiceStub(_CHANNEL)
 
 
 async def shutdown_http() -> None:
-    """Close the shared client. Call this after the worker task has finished."""
-    global _CLIENT
+    """Close the shared clients. Call this after the worker task has finished."""
+    global _CLIENT, _CHANNEL, _STUB
     if _CLIENT is not None:
         await _CLIENT.aclose()
         _CLIENT = None
+    if _CHANNEL is not None:
+        await _CHANNEL.close()
+        _CHANNEL = None
+        _STUB = None
 
 
 def _client() -> httpx.AsyncClient:
     if _CLIENT is None or _CLIENT.is_closed:
         raise RuntimeError("HTTP client is not open")
     return _CLIENT
+
+
+def _stub() -> trade_action_pb2_grpc.TradeActionServiceStub:
+    if _STUB is None:
+        raise RuntimeError("trade-action gRPC client is not open")
+    return _STUB
 
 
 async def fetch_json_once(url, timeout=None):
@@ -83,13 +106,22 @@ async def fetch_json_once(url, timeout=None):
         await response.aclose()
 
 
-def _trade_action_url(payload):
+def _label(payload) -> str:
+    if isinstance(payload, list):
+        return f"batch of {len(payload)} orders"
+    return "single order"
+
+
+def _rpc_request(payload):
+    """Build the unary request. A list is a batch; anything else is one action."""
     if isinstance(payload, list):
         return (
-            f"{_TRADE_ACTION_URL}/trade-actions/batch",
-            f"batch of {len(payload)} orders",
+            trade_action_pb2.TradeActionBatch(
+                actions=[dict_to_trade_action(item) for item in payload]
+            ),
+            True,
         )
-    return f"{_TRADE_ACTION_URL}/trade-actions", "single order"
+    return dict_to_trade_action(payload), False
 
 
 def _ids(payload):
@@ -129,58 +161,59 @@ def _message_from_response(response) -> str:
 
 
 async def send_to_trade_action_service(payload, *, wake_on_stop: bool = False) -> bool:
-    """POST the same body until trade-action accepts it or the failure is permanent.
+    """Submit the same action until trade-action accepts it or the failure is permanent.
 
-    400 is not retried. 503 and connection errors retry up to three times with
-    the same `client_request_id`. The worker passes `wake_on_stop=True` so
-    `/stop` aborts the backoff. Route calls sleep the full delay.
+    INVALID_ARGUMENT is not retried. UNAVAILABLE and deadline errors retry up
+    to three times with the same `client_request_id`. The worker passes
+    `wake_on_stop=True` so `/stop` aborts the backoff. Route calls sleep the
+    full delay.
     """
-    url, label = _trade_action_url(payload)
+    label = _label(payload)
     action_type, client_request_id, symbol = _ids(payload)
+    request, batch = _rpc_request(payload)
+    method = _stub().SubmitTradeActionBatch if batch else _stub().SubmitTradeAction
     delay_s = 0.5
     for attempt in range(1, 4):
         try:
-            response = await _client().post(url, json=payload)
-            try:
-                if response.status_code == 503 and attempt < 3:
-                    logging.warning(
-                        "trade-action overloaded %s attempt=%s action_type=%s client_request_id=%s symbol=%s",
-                        label,
-                        attempt,
-                        action_type,
-                        client_request_id,
-                        symbol,
-                    )
-                elif response.is_success:
-                    logging.info(
-                        "Sent %s client_request_id=%s",
-                        label,
-                        client_request_id,
-                    )
-                    return True
-                else:
-                    logging.error(
-                        "trade-action rejected %s status=%s body=%s action_type=%s client_request_id=%s symbol=%s",
-                        label,
-                        response.status_code,
-                        response.text,
-                        action_type,
-                        client_request_id,
-                        symbol,
-                    )
-                    record_send_failure()
-                    return False
-            finally:
-                await response.aclose()
-        except httpx.TransportError:
-            logging.exception(
-                "trade-action unreachable %s attempt=%s action_type=%s client_request_id=%s symbol=%s",
+            await method(request, timeout=_HTTP_TIMEOUT_SECONDS)
+            logging.info(
+                "Sent %s client_request_id=%s",
                 label,
-                attempt,
-                action_type,
                 client_request_id,
-                symbol,
             )
+            return True
+        except grpc.RpcError as exc:
+            code = exc.code()
+            if code == grpc.StatusCode.UNAVAILABLE and attempt < 3:
+                logging.warning(
+                    "trade-action overloaded %s attempt=%s action_type=%s client_request_id=%s symbol=%s",
+                    label,
+                    attempt,
+                    action_type,
+                    client_request_id,
+                    symbol,
+                )
+            elif code == grpc.StatusCode.DEADLINE_EXCEEDED:
+                logging.exception(
+                    "trade-action unreachable %s attempt=%s action_type=%s client_request_id=%s symbol=%s",
+                    label,
+                    attempt,
+                    action_type,
+                    client_request_id,
+                    symbol,
+                )
+            else:
+                logging.error(
+                    "trade-action rejected %s status=%s body=%s action_type=%s client_request_id=%s symbol=%s",
+                    label,
+                    code.name,
+                    exc.details(),
+                    action_type,
+                    client_request_id,
+                    symbol,
+                )
+                record_send_failure()
+                return False
         if attempt == 3 or await pause_for_retry(delay_s, wake_on_stop=wake_on_stop):
             break
         delay_s *= 2
@@ -221,17 +254,31 @@ async def push_provider_mode_best_effort() -> None:
 
 
 async def forward_supplied_trade_action(payload):
-    """POST a caller-supplied intention once.
+    """Submit a caller-supplied intention once.
 
-    4xx becomes 400 with trade-action's message. Connection failure and 503
-    become 502. The body is not retried here: the caller still holds the
-    original `client_request_id` and can resubmit it.
+    INVALID_ARGUMENT becomes 400 with trade-action's message. Any other RPC
+    failure becomes 502. The body is not retried here: the caller still holds
+    the original `client_request_id` and can resubmit it.
     """
-    url, label = _trade_action_url(payload)
+    label = _label(payload)
     action_type, client_request_id, symbol = _ids(payload)
+    request, batch = _rpc_request(payload)
+    method = _stub().SubmitTradeActionBatch if batch else _stub().SubmitTradeAction
     try:
-        response = await _client().post(url, json=payload)
-    except httpx.TransportError as exc:
+        response = await method(request, timeout=_HTTP_TIMEOUT_SECONDS)
+    except grpc.RpcError as exc:
+        record_send_failure()
+        if exc.code() == grpc.StatusCode.INVALID_ARGUMENT:
+            logging.error(
+                "trade-action-service rejected %s status=%s body=%s action_type=%s client_request_id=%s symbol=%s",
+                label,
+                exc.code().name,
+                exc.details(),
+                action_type,
+                client_request_id,
+                symbol,
+            )
+            raise ApiError(400, exc.details() or "trade-action-service rejected the trade action") from exc
         logging.exception(
             "Failed to forward %s action_type=%s client_request_id=%s symbol=%s",
             label,
@@ -239,29 +286,12 @@ async def forward_supplied_trade_action(payload):
             client_request_id,
             symbol,
         )
-        record_send_failure()
         raise ApiError(502, _UNREACHABLE) from exc
-    try:
-        if response.is_success:
-            logging.info(
-                "Successfully forwarded %s client_request_id=%s",
-                label,
-                client_request_id,
-            )
-            return _json_body(response)
-        detail = _message_from_response(response)
-        logging.error(
-            "trade-action-service rejected %s status=%s body=%s action_type=%s client_request_id=%s symbol=%s",
-            label,
-            response.status_code,
-            response.text,
-            action_type,
-            client_request_id,
-            symbol,
-        )
-        record_send_failure()
-        if response.status_code == 503 or response.status_code >= 500:
-            raise ApiError(502, _UNREACHABLE)
-        raise ApiError(400, detail)
-    finally:
-        await response.aclose()
+    logging.info(
+        "Successfully forwarded %s client_request_id=%s",
+        label,
+        client_request_id,
+    )
+    if batch:
+        return batch_accepted_to_dict(response)
+    return accepted_to_dict(response)

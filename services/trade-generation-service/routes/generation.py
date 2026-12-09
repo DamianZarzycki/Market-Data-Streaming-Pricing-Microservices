@@ -18,7 +18,7 @@ from generator.lifecycle import (
 
 
 def register(app: FastAPI) -> None:
-    # Async: may read Postgres and post to trade-action. The lock is shared
+    # Async: may read Postgres and submit to trade-action. The lock is shared
     # with the worker task on this loop.
     @app.get("/generate-once")
     async def generate_once():
@@ -43,7 +43,7 @@ def register(app: FastAPI) -> None:
             raise ApiError(400, str(exc)) from exc
         return intention if intention else {"message": "No trade intention generated."}
 
-    # Async: one close query, then one batch POST.
+    # Async: one close query, then one batch submit.
     @app.get("/generate-batch")
     async def generate_multiple():
         logging.info("Received request to generate multiple trade intentions")

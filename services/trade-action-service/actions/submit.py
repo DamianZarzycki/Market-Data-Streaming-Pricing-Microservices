@@ -161,7 +161,7 @@ async def _overload(item: dict, *, batch: bool, accepted_so_far: int | None) -> 
 
 
 async def submit_trade_action(item: dict) -> AcceptedResponse:
-    logging.info("New /trade-actions request received")
+    logging.info("New trade action received")
     action, error = await _validate_item(item)
     if error or action is None:
         message = error or "Invalid trade action"
@@ -178,7 +178,7 @@ async def submit_trade_action(item: dict) -> AcceptedResponse:
 
 
 async def submit_trade_action_batch(items: list) -> BatchAcceptedResponse:
-    logging.info("New /trade-actions/batch request received")
+    logging.info("New trade action batch received")
     accepted_count = 0
     errors = []
 

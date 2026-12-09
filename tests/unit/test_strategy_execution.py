@@ -13,6 +13,7 @@ for entry in (str(BACKEND), str(SERVICE)):
         sys.path.insert(0, entry)
 
 from execution.worker import LiveConfig, LiveExecutionWorker
+from shared.trading_shared.grpc.convert import trade_action_to_dict
 from api.schemas import (
     MISSING_DATA,
     STALE_DATA,
@@ -30,7 +31,7 @@ STRATEGY_ID = "sma_cross:finnhub:AAPL:60s"
 
 def _config(attempts: int = 2) -> LiveConfig:
     return LiveConfig(
-        trade_action_url="http://trade-action/trade-actions",
+        trade_action_target="trade-action-service:8081",
         blotter_url="http://blotter/trades",
         queue_max=4,
         close_attempts=attempts,
@@ -84,25 +85,32 @@ class Response:
 
 
 class Http:
-    def __init__(self, get_responses=None, *, post_fail=False):
+    def __init__(self, get_responses=None):
         self.get_responses = list(get_responses or [])
-        self.post_fail = post_fail
-        self.posts = []
         self.gets = []
-
-    async def post(self, url, json):
-        self.posts.append((url, json))
-        return Response(fail=self.post_fail)
 
     async def get(self, url, params):
         self.gets.append((url, params))
         return self.get_responses.pop(0)
 
 
+class TradeActions:
+    def __init__(self, *, fail=False):
+        self.fail = fail
+        self.calls = []
+
+    async def SubmitTradeAction(self, request, timeout=None):
+        self.calls.append((request, timeout))
+        if self.fail:
+            raise RuntimeError("gRPC failed")
+
+
 def test_paper_mode_logs_actions_without_queuing_http_work(caplog):
     worker = LiveExecutionWorker(_config())
     http = Http()
+    actions = TradeActions()
     worker._http = http
+    worker._trade_actions = actions
     with caplog.at_level(logging.INFO):
         assert worker.enqueue(
             _event(StrategyState.FLAT, StrategyState.LONG, live=False),
@@ -117,7 +125,7 @@ def test_paper_mode_logs_actions_without_queuing_http_work(caplog):
 
     assert worker.enqueued_count == 0
     assert worker._queue.empty()
-    assert http.posts == []
+    assert actions.calls == []
     assert http.gets == []
     assert "execution_mode=PAPER action=OPEN_TRADE outcome=logged" in caplog.text
     assert "execution_mode=PAPER action=CLOSE_TRADE outcome=logged" in caplog.text
@@ -159,13 +167,16 @@ def test_live_open_uses_signal_id_and_first_quote_price(caplog):
     async def run():
         worker = LiveExecutionWorker(_config())
         http = Http([Response({"trades": []})])
+        actions = TradeActions()
         worker._http = http
+        worker._trade_actions = actions
         event = _event(StrategyState.FLAT, StrategyState.LONG)
         assert worker.enqueue(event, Decimal("101.25"), AT) is True
         task = asyncio.create_task(worker.run())
         await worker.stop()
         await task
-        payload = http.posts[0][1]
+        payload = trade_action_to_dict(actions.calls[0][0])
+        assert actions.calls[0][1] == worker.config.request_timeout_seconds
         assert payload["action_type"] == "OPEN_TRADE"
         assert payload["client_request_id"] == str(event.signal_id)
         assert payload["trade_price"] == "101.25"
@@ -182,14 +193,17 @@ def test_warmup_long_without_trade_opens_one():
     async def run():
         worker = LiveExecutionWorker(_config())
         http = Http([Response({"trades": []})])
+        actions = TradeActions()
         worker._http = http
+        worker._trade_actions = actions
         event = _event(StrategyState.WAIT, StrategyState.LONG)
         worker.enqueue(event, Decimal("101"), AT)
         task = asyncio.create_task(worker.run())
         await worker.stop()
         await task
-        assert http.posts[0][1]["action_type"] == "OPEN_TRADE"
-        assert http.posts[0][1]["trade_price"] == "101"
+        payload = trade_action_to_dict(actions.calls[0][0])
+        assert payload["action_type"] == "OPEN_TRADE"
+        assert payload["trade_price"] == "101"
         assert worker._open_request_ids[STRATEGY_ID] == str(event.signal_id)
 
     asyncio.run(run())
@@ -198,14 +212,16 @@ def test_warmup_long_without_trade_opens_one():
 def test_warmup_long_adopts_an_existing_strategy_trade():
     async def run():
         worker = LiveExecutionWorker(_config())
+        actions = TradeActions()
         worker._http = Http(
             [Response({"trades": [{"client_request_id": "already-open", "trade_id": "t1"}]})]
         )
+        worker._trade_actions = actions
         worker.enqueue(_event(StrategyState.WAIT, StrategyState.LONG), Decimal("101"), AT)
         task = asyncio.create_task(worker.run())
         await worker.stop()
         await task
-        assert worker._http.posts == []
+        assert actions.calls == []
         assert worker._open_request_ids[STRATEGY_ID] == "already-open"
 
     asyncio.run(run())
@@ -251,9 +267,11 @@ def test_warmup_long_without_trade_audits_mismatch_and_does_not_open(monkeypatch
 
     async def run():
         worker = LiveExecutionWorker(_config())
+        actions = TradeActions()
         worker._http = Http([Response({"trades": []})])
+        worker._trade_actions = actions
         await worker.report_warmup_mismatches([_live_strategy()], lambda _config: True)
-        assert worker._http.posts == []
+        assert actions.calls == []
 
     asyncio.run(run())
     assert calls[0][0][0] is EventType.POSITION_MISMATCH
@@ -269,11 +287,13 @@ def test_warmup_long_with_a_trade_does_not_open_or_audit(monkeypatch):
 
     async def run():
         worker = LiveExecutionWorker(_config())
+        actions = TradeActions()
         worker._http = Http(
             [Response({"trades": [{"trade_id": "t1", "client_request_id": "open"}]})]
         )
+        worker._trade_actions = actions
         await worker.report_warmup_mismatches([_live_strategy()], lambda _config: True)
-        assert worker._http.posts == []
+        assert actions.calls == []
 
     asyncio.run(run())
     assert calls == []
@@ -299,7 +319,9 @@ def test_close_retries_blotter_and_http_failure_does_not_stop_worker(caplog):
                 Response({"trades": [{"trade_id": "trade-1"}]}),
             ]
         )
+        actions = TradeActions()
         worker._http = http
+        worker._trade_actions = actions
         opened = _event(StrategyState.FLAT, StrategyState.LONG, 0)
         closed = _event(StrategyState.LONG, StrategyState.FLAT, 1)
         worker.enqueue(opened, Decimal("101"), AT)
@@ -308,11 +330,13 @@ def test_close_retries_blotter_and_http_failure_does_not_stop_worker(caplog):
         await worker.stop()
         await task
         assert len(http.gets) == 2
-        assert http.posts[-1][1]["action_type"] == "CLOSE_TRADE"
-        assert http.posts[-1][1]["trade_id"] == "trade-1"
+        closed_payload = trade_action_to_dict(actions.calls[-1][0])
+        assert closed_payload["action_type"] == "CLOSE_TRADE"
+        assert closed_payload["trade_id"] == "trade-1"
 
         failing = LiveExecutionWorker(_config())
-        failing._http = Http([Response({"trades": []})], post_fail=True)
+        failing._http = Http([Response({"trades": []})])
+        failing._trade_actions = TradeActions(fail=True)
         failing.enqueue(opened, Decimal("101"), AT)
         failing_task = asyncio.create_task(failing.run())
         await failing.stop()

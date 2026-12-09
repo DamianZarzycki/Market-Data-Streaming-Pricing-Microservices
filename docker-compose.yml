@@ -14,6 +14,7 @@ x-service-urls: &service-urls
   PRICING_SERVICE_URL: ${PRICING_SERVICE_URL:-http://pricing-service:8002}
   BOOKS_SERVICE_URL: ${BOOKS_SERVICE_URL:-http://books-service:8004}
   TRADE_ACTION_SERVICE_URL: ${TRADE_ACTION_SERVICE_URL:-http://trade-action-service:8080}
+  TRADE_ACTION_GRPC_TARGET: ${TRADE_ACTION_GRPC_TARGET:-trade-action-service:8081}
   TRADE_GENERATION_SERVICE_URL: ${TRADE_GENERATION_SERVICE_URL:-http://trade-generation-service:8007}
   BLOTTER_SERVICE_URL: ${BLOTTER_SERVICE_URL:-http://blotter-service:8006}
 
@@ -200,6 +201,7 @@ services:
     build: ./services/trade-action-service
     ports:
       - "8080:8080"
+      - "8081:8081"
     volumes:
       - ./shared:/app/shared
     environment:
@@ -213,6 +215,7 @@ services:
       TRADE_ACTION_THROUGHPUT_WINDOW_SECONDS: ${TRADE_ACTION_THROUGHPUT_WINDOW_SECONDS:-60}
       TRADE_ACTION_PRESSURE_FILL_PCT: ${TRADE_ACTION_PRESSURE_FILL_PCT:-70}
       USE_PROVIDER_DATA: ${USE_PROVIDER_DATA:-false}
+      TRADE_ACTION_GRPC_PORT: ${TRADE_ACTION_GRPC_PORT:-8081}
     depends_on: *depends-on-db
   strategy-service:
     build: ./services/strategy-service

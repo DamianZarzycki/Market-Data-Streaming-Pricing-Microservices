@@ -9,6 +9,7 @@ import metrics
 import worker
 from api.errors import install_error_handlers
 from routes import register_routes
+from rpc import serve
 from shared.trading_shared.audit import AuditLogger
 from shared.trading_shared.db import dispose_async_engine
 from shared.trading_shared.enums import EventType
@@ -33,9 +34,14 @@ async def lifespan(app: FastAPI):
     # Set before the task is scheduled so a health probe during startup is UP.
     metrics.set_worker_running(True)
     task = asyncio.create_task(worker.trade_action_worker(), name="trade-action-worker")
+    grpc_server = await serve()
     try:
         yield
     finally:
+        # Stop accepting submits before the worker is cancelled. grace 0 drops
+        # calls that have not reached submit; the queue worker still finishes
+        # the action it already took.
+        await grpc_server.stop(0)
         # task.cancel() lands on trade_queue.get() when idle, or is shielded
         # until the in-flight handler commits.
         task.cancel()

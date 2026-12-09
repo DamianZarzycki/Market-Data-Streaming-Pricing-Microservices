@@ -554,7 +554,7 @@ def test_paper_logs_only_after_the_signal_is_saved(caplog):
     publisher = SignalPublisher(sse_queue_max=4)
     execution = LiveExecutionWorker(
         LiveConfig(
-            trade_action_url="http://trade-action/trade-actions",
+            trade_action_target="trade-action-service:8081",
             blotter_url="http://blotter/trades",
             queue_max=4,
             close_attempts=1,

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 
+import grpc
 import httpx2
 
 from api.schemas import SUPPRESSED_DATA_REASONS, ExecutionMode, SignalUpdateEvent
@@ -17,16 +18,18 @@ from shared.trading_shared.enums import (
     TradeSource,
     TradeStatus,
 )
-from shared.trading_shared.env import env, env_float, env_int
+from shared.trading_shared.env import env, env_float, env_int, env_str
+from shared.trading_shared.grpc import trade_action_pb2_grpc
+from shared.trading_shared.grpc.convert import dict_to_trade_action
 from domain.state_machine import StrategyState
 from observability.audit import schedule_audit, strategy_context_from, strategy_message
 
 
 @dataclass(frozen=True, slots=True)
 class LiveConfig:
-    """URLs and limits used by the LIVE execution worker."""
+    """Targets and limits used by the LIVE execution worker."""
 
-    trade_action_url: str
+    trade_action_target: str
     blotter_url: str
     queue_max: int
     close_attempts: int
@@ -37,7 +40,10 @@ class LiveConfig:
     def from_env(cls) -> "LiveConfig":
         """Build LiveConfig from process environment variables."""
         return cls(
-            trade_action_url=f"{env('TRADE_ACTION_SERVICE_URL').rstrip('/')}/trade-actions",
+            trade_action_target=env_str(
+                "TRADE_ACTION_GRPC_TARGET",
+                "trade-action-service:8081",
+            ),
             blotter_url=f"{env('BLOTTER_SERVICE_URL').rstrip('/')}/trades",
             queue_max=env_int("STRATEGY_EXECUTION_QUEUE_MAX", 256, minimum=1),
             close_attempts=env_int("STRATEGY_CLOSE_ATTEMPTS", 5, minimum=1),
@@ -69,21 +75,30 @@ class LiveExecutionWorker:
             maxsize=config.queue_max
         )
         self._http: httpx2.AsyncClient | None = None
+        self._channel: grpc.aio.Channel | None = None
+        self._trade_actions = None
         self._open_request_ids: dict[str, str] = {}
         self.enqueued_count = 0
         self.dropped_count = 0
         self.error_count = 0
 
     def open_http(self) -> None:
-        """Create the shared HTTP client used for trade-action and blotter calls."""
+        """Open the blotter HTTP client and the trade-action gRPC channel."""
         self._http = httpx2.AsyncClient(timeout=self.config.request_timeout_seconds)
+        self._channel = grpc.aio.insecure_channel(self.config.trade_action_target)
+        self._trade_actions = trade_action_pb2_grpc.TradeActionServiceStub(self._channel)
 
     async def close_http(self) -> None:
-        """Close the shared HTTP client if one is open."""
+        """Close the blotter HTTP client and the trade-action gRPC channel."""
         http = self._http
+        channel = self._channel
         self._http = None
+        self._channel = None
+        self._trade_actions = None
         if http is not None:
             await http.aclose()
+        if channel is not None:
+            await channel.close()
 
     def enqueue(
         self,
@@ -192,7 +207,7 @@ class LiveExecutionWorker:
         await self._open_trade(task)
 
     async def _open_trade(self, task: ExecutionTask) -> None:
-        """Post an OPEN_TRADE action and remember the client request id."""
+        """Submit an OPEN_TRADE action and remember the client request id."""
         event = task.event
         payload = {
             "action_type": ActionType.OPEN_TRADE.value,
@@ -209,7 +224,7 @@ class LiveExecutionWorker:
             "reference_price_timestamp": task.execution_timestamp.isoformat(),
             "source": TradeSource.STRATEGY_SERVICE.value,
         }
-        await self._post_action(payload)
+        await self._submit_action(payload)
         self._open_request_ids[event.strategy_id] = str(event.signal_id)
         self._log_action(
             event,
@@ -228,7 +243,7 @@ class LiveExecutionWorker:
         )
 
     async def _close_trade(self, task: ExecutionTask) -> None:
-        """Resolve the opening trade and post a CLOSE_TRADE action when possible."""
+        """Resolve the opening trade and submit a CLOSE_TRADE action when possible."""
         open_request_id = self._open_request_ids.get(task.event.strategy_id)
         if open_request_id is None:
             logging.error(
@@ -275,7 +290,7 @@ class LiveExecutionWorker:
             "symbol": task.event.symbol,
             "market_data_provider": task.event.provider,
         }
-        await self._post_action(payload)
+        await self._submit_action(payload)
         self._log_action(
             task.event,
             task.execution_price,
@@ -363,12 +378,14 @@ class LiveExecutionWorker:
             trade_id,
         )
 
-    async def _post_action(self, payload: dict) -> None:
-        """POST a trade action payload to the trade-action service."""
-        if self._http is None:
-            raise RuntimeError("LIVE execution HTTP client is not open")
-        response = await self._http.post(self.config.trade_action_url, json=payload)
-        response.raise_for_status()
+    async def _submit_action(self, payload: dict) -> None:
+        """Send one trade action over gRPC. A failed status raises."""
+        if self._trade_actions is None:
+            raise RuntimeError("LIVE execution gRPC client is not open")
+        await self._trade_actions.SubmitTradeAction(
+            dict_to_trade_action(payload),
+            timeout=self.config.request_timeout_seconds,
+        )
 
     async def _find_trade(self, **params):
         """Query the blotter for the first matching trade, or return None."""

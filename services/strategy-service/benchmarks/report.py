@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from benchmarks.bench_indicators import indicators_passed, run_indicator_benchmarks
+from benchmarks.bench_signal_transport import SignalTransportResult, run_signal_transport
 from benchmarks.bench_replay import (
     replay_suite_passed,
     run_memory,
@@ -33,13 +34,15 @@ def stamped_report_path(moment: datetime | None = None) -> Path:
 
 
 def _signal_transport_lines() -> list[str]:
-    """Describe the live signal path. This is the baseline for a later gRPC comparison."""
+    """Describe the live signal path. The following section times the send."""
     return [
         "## Signal transport",
         "",
         "Live signals use HTTP Server-Sent Events, not an RPC. "
-        "The tables below time indicator and strategy updates only. "
-        "They do not time this send path, so they are not a gRPC comparison.",
+        "Indicator and strategy tables time the calculation only. "
+        "Signal send to receive, below, times the handoff from deliver "
+        "until a localhost client reads the frame. "
+        "That measurement does not include gRPC or trade-action.",
         "",
         _md_table(
             ["Step", "What is used"],
@@ -72,8 +75,37 @@ def _signal_transport_lines() -> list[str]:
                 ],
                 [
                     "Not this stream",
-                    "LIVE orders are a separate HTTP call to Trade Action Service.",
+                    "LIVE orders are a separate gRPC call to Trade Action Service.",
                 ],
+            ],
+        ),
+        "",
+    ]
+
+
+def _signal_send_lines(result: SignalTransportResult) -> list[str]:
+    """Timed deliver-to-read section. gRPC and the database are outside this clock."""
+    return [
+        "## Signal send to receive",
+        "",
+        "The clock starts at `SignalPublisher.deliver`, which is where "
+        "`quote_to_signal` stops, and ends when an already connected localhost "
+        "client has read the matching `event: signal_update` frame from "
+        "`GET /signals/stream`. "
+        "That includes the subscriber queue, JSON encoding, SSE framing, and the HTTP read. "
+        "It does not include the quote, the signal insert, the database, gRPC, or trade-action.",
+        "",
+        _md_table(
+            ["Calls", "Frame bytes", "p50 µs", "p95 µs", "p99 µs", "max µs"],
+            [
+                [
+                    result.calls,
+                    result.frame_bytes,
+                    result.p50_us,
+                    result.p95_us,
+                    result.p99_us,
+                    result.max_us,
+                ]
             ],
         ),
         "",
@@ -90,6 +122,7 @@ def _md_table(headers: list[str], rows: list[list[object]]) -> str:
 def render_report(
     *,
     machine: dict[str, str],
+    signal_transport: SignalTransportResult,
     indicators,
     latency,
     multi,
@@ -113,6 +146,7 @@ def render_report(
         ),
         "",
         *_signal_transport_lines(),
+        *_signal_send_lines(signal_transport),
         "## Indicators",
         "",
         "Target for incremental median (GC on): **≤ 2 µs**.",
@@ -283,6 +317,7 @@ def render_report(
 def run_full_suite(*, quick: bool = False) -> tuple[str, bool]:
     """Execute all benches and return Markdown plus overall pass/fail."""
     if quick:
+        signal_transport = run_signal_transport(calls=200, warmup=20)
         indicators = run_indicator_benchmarks(calls=500, repeats=2, warmup=50)
         latency = run_strategy_latency(calls=500, warmup=50)
         multi = run_multi_strategy_throughput(bars=2_000, warmup=50)
@@ -291,6 +326,7 @@ def run_full_suite(*, quick: bool = False) -> tuple[str, bool]:
         memory = run_memory(checkpoint=200, bars=2_000)
         hotspots = run_profile(bars=2_000)
     else:
+        signal_transport = run_signal_transport()
         indicators = run_indicator_benchmarks()
         latency = run_strategy_latency()
         multi = run_multi_strategy_throughput()
@@ -310,6 +346,7 @@ def run_full_suite(*, quick: bool = False) -> tuple[str, bool]:
         )
     markdown = render_report(
         machine=machine_info(),
+        signal_transport=signal_transport,
         indicators=indicators,
         latency=latency,
         multi=multi,
