@@ -53,9 +53,13 @@ class _Terms:
 
 
 def _normalize_trade_source(source_value):
-    """Keep TRADING_TICKET and GENERATED. Anything else is GENERATED."""
+    """Keep known trade sources. Anything else is GENERATED."""
     normalized = (source_value or "").strip().upper()
-    if normalized in (TradeSource.TRADING_TICKET.value, TradeSource.GENERATED.value):
+    if normalized in (
+        TradeSource.TRADING_TICKET.value,
+        TradeSource.GENERATED.value,
+        TradeSource.STRATEGY_SERVICE.value,
+    ):
         return normalized
     return TradeSource.GENERATED.value
 
