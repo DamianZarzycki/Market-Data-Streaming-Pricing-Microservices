@@ -134,6 +134,8 @@ def test_freshness_and_close_reads_skip_the_raw_payload():
     assert "raw_payload" not in freshness
     assert "asset_class" in freshness
     assert "received_at" in freshness
+    assert "lower(" in freshness
+    assert "upper(" in freshness
     assert "raw_payload" not in close_price
     assert "bid" in close_price
     assert "ask" in close_price
@@ -215,6 +217,11 @@ def test_open_keeps_ticket_source_and_parsed_timestamp_until_commit():
     assert opened.trade_values["reference_price_timestamp"] is None
     assert opened.process_note == "trade created"
     db.commit.assert_not_awaited()
+
+
+def test_strategy_service_is_a_preserved_trade_source():
+    mods = _loaded()
+    assert mods.open_trade._normalize_trade_source("strategy_service") == "STRATEGY_SERVICE"
 
 
 def test_futures_open_stores_the_multiplier_on_the_instrument():

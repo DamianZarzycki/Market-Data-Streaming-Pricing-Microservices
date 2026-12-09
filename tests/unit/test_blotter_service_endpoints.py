@@ -130,9 +130,11 @@ def test_trades_forwards_query_filters():
             "/trades",
             params={
                 "book_id": "b1",
+                "client_request_id": "request-1",
                 "asset_class": "EQUITY",
                 "status": "ACTIVE",
                 "symbol": "ACME",
+                "source": "STRATEGY_SERVICE",
                 "first_only": "yes",
                 "page": 2,
                 "limit": 5,
@@ -143,9 +145,11 @@ def test_trades_forwards_query_filters():
     assert response.json() == {"trades": [{"trade_id": "t1", "valuation": None}]}
     assert captured == {
         "book_id": "b1",
+        "client_request_id": "request-1",
         "asset_class": "EQUITY",
         "status": "ACTIVE",
         "symbol": "ACME",
+        "source": "STRATEGY_SERVICE",
         "first_only": True,
         "page": 2,
         "limit": 5,
