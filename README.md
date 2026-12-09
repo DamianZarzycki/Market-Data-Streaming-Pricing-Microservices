@@ -366,3 +366,62 @@ FUTURES  ES / BUY / 1 / contract_multiplier 50 / underlying_symbol SPY
 ```
 
 Coverage of symbols and endpoints: `services/market-data-service-integration/ASSET_CLASS_COVERAGE.md`.
+
+
+
+
+
+## Strategy service (port 8009)
+
+A quote from the integration SSE becomes a signal only after the bar closes and the signal row is inserted. `StrategyRunner` does not publish straight to subscribers.
+
+```
+SSE quote
+  → BarBuilder (validation, OHLC)
+  → closed bar
+  → PersistenceWorker (bar)
+  → StrategyRunner.on_bar
+       registry.matching(bar)  → which strategies
+       strategy.advance(close) → indicators + state
+  → PersistenceWorker (signal)
+  → after INSERT:
+       SignalPublisher.deliver  → SSE /signals/stream
+       LiveExecutionWorker      → LIVE position changes only
+```
+
+`registry.matching` selects ACTIVE and PAUSED strategies for that provider, symbol, and interval. PAUSED strategies still advance so indicators stay current; they do not publish or trade. `strategy.advance` updates indicators and the position state (`WAIT`, `FLAT`, `LONG`). A signal is queued when the position changes, or on a heartbeat bar. SSE delivery and LIVE execution run only after that insert succeeds. PAPER mode logs the action and does not call trade-action-service.
+
+## Strategy service replay benchmark
+
+The replay target is p95 ≤ 50 ms for 10 000 closes. The first measurement of `run_replay` was about 72 ms at p95 and failed that gate.
+
+Splitting the loop showed the indicators and `advance` were already inside the budget (about 28–31 ms). The extra time was Pydantic: every bar built a `ReplayStep` and ran `validate_python`, so 10 000 closes meant 10 000 validations inside the engine.
+
+`run_replay` now returns the `StrategyStep` objects that `advance` already creates. `ReplayStep` is built only in the HTTP route, when the response is assembled (`to_replay_steps`). The JSON contract is unchanged. The engine no longer depends on the API schema, so the benchmark measures the replay loop rather than response validation.
+
+After that split, `run_replay` on 10 000 prices is p95 42.5 ms and passes. The route still builds `ReplayStep` for the response, but with `model_construct`, so trusted engine steps are not run through `validate_python` again. The JSON contract stays the same. Full numbers: `services/strategy-service/docs/benchmarks.md`.
+
+### How to run
+
+Run these from `backend/`. `pytest` is the virtualenv module, not a command on `PATH`.
+
+```bash
+# Live counters. strategy-service must already be up on port 8009.
+# quote_to_signal ends when the signal is handed to SSE subscribers.
+# It does not include the HTTP call to trade-action-service.
+curl -s http://127.0.0.1:8009/metrics
+
+# Indicator and strategy latency tables.
+# Writes services/strategy-service/docs/benchmarks-<timestamp>.md
+services/strategy-service/run_benchmarks.sh
+
+# Reference tests against the lesson series.
+.venv/bin/python -m pytest tests/strategies tests/indicators -m strategy
+
+# Hypothesis invariants.
+.venv/bin/python -m pytest tests/properties -m properties
+
+# Integration. Postgres from the main Compose stack must be on 127.0.0.1:5433.
+# The test starts its own fake quote stream (18005) and strategy-service (18009).
+.venv/bin/python -m pytest services/strategy-service/tests/integration/test_strategy_stream.py -m integration
+```

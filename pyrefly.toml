@@ -1,5 +1,7 @@
 # Shared package + Alembic live under backend/. Services keep their own
-# pyrefly.toml so sibling modules (worker, app, custom_server) do not collide.
+# pyrefly.toml so sibling modules (worker, app, custom_server) do not collide,
+# and each one extends this file for the virtualenv. A nearer config does not
+# inherit that interpreter unless it extends this file.
 # tests/unit is on sys.path when pytest loads a test, which is how
 # `import service_loader` resolves.
 search-path = [".", "tests/unit"]
