@@ -32,10 +32,12 @@ def register(app: FastAPI) -> None:
             {
                 "trades": await trades_service.fetch_trades(
                     db,
+                    client_request_id=query.client_request_id,
                     book_id=query.book_id,
                     asset_class=query.asset_class,
                     status=query.status,
                     symbol=query.symbol,
+                    source=query.source,
                     first_only=query.first_only,
                     page=query.page,
                     limit=query.limit,
