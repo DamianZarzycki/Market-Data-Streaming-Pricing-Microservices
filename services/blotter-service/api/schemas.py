@@ -18,9 +18,11 @@ class TradeListQuery(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     book_id: str | None = None
+    client_request_id: str | None = None
     asset_class: str | None = None
     status: str | None = None
     symbol: str | None = None
+    source: str | None = None
     first_only: bool = False
     page: int = Field(default=1, ge=1)
     limit: int = Field(default=50, ge=1, le=200)
@@ -132,12 +134,33 @@ class TradeListResponse(BaseModel):
     trades: list[TradeRecord]
 
 
+class AuditLogRecord(BaseModel):
+    """One `audit_logs` row. Money is not involved; timestamps are already ISO text."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    audit_id: str
+    event_type: str
+    message: str
+    service_name: str | None = None
+    entity_type: str | None = None
+    entity_id: str | None = None
+    correlation_id: str | None = None
+    severity: str | None = None
+    payload: dict[str, Any] | None = None
+    created_at: str | None = None
+
+
 class TradeDetailResponse(BaseModel):
     trade: TradeRecord
     latest_valuation: LiveValuation | None = None
     valuation_history: list[ValuationRecord]
-    audit_logs: list[Any] = Field(default_factory=list)
+    audit_logs: list[AuditLogRecord] = Field(default_factory=list)
 
 
 class ValuationListResponse(BaseModel):
     valuations: list[ValuationRecord]
+
+
+class AuditLogListResponse(BaseModel):
+    audit_logs: list[AuditLogRecord]

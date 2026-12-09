@@ -4,6 +4,7 @@ from fastapi import status
 from shared.trading_shared.audit import append_audit
 from shared.trading_shared.enums import EntityType, EventType, Severity, TradeStatus
 from shared.trading_shared.models import Book, Trade
+from shared.trading_shared.serialization import object_snapshot
 from sqlalchemy import exists, func, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -124,7 +125,7 @@ async def create_books_batch(db, books_data: list, created_by=None):
         service_name=SERVICE_NAME,
         severity=Severity.INFO,
         entity_type=EntityType.BOOK.value,
-        payload={"created_books": created_ids, "performed_by": created_by},
+        payload={"after": [object_snapshot(book) for book in created_books]},
     )
     return created_ids
 
@@ -136,6 +137,7 @@ async def update_book(db, book_id, data, updated_by=None):
         raise ApiError(status.HTTP_404_NOT_FOUND, "Book not found")
 
     values = _values(data)
+    before = object_snapshot(book)
     if "name" in values:
         book.name = values["name"]
 
@@ -169,7 +171,7 @@ async def update_book(db, book_id, data, updated_by=None):
         severity=Severity.INFO,
         entity_type=EntityType.BOOK.value,
         entity_id=str(book_id),
-        payload={"performed_by": updated_by},
+        payload={"before": before, "after": object_snapshot(book)},
     )
     return {"message": f"Book with id {book_id} updated successfully"}
 
@@ -226,6 +228,7 @@ async def delete_book(db, book_id):
             payload={"active_trades": active_trades},
         )
 
+    before = object_snapshot(book)
     book.is_active = False
     append_audit(
         db,
@@ -235,5 +238,6 @@ async def delete_book(db, book_id):
         severity=Severity.INFO,
         entity_type=EntityType.BOOK.value,
         entity_id=str(book_id),
+        payload={"before": before},
     )
     return {"message": f"Book with id {book_id} marked as inactive"}

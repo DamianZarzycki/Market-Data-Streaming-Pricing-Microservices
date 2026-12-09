@@ -13,6 +13,8 @@ from shared.trading_shared.repositories import (
     MarketDataProviderRequestRepository,
     MarketDataRepository,
     MarketDataSnapshotRepository,
+    StrategyBarRepository,
+    StrategySignalRepository,
     TradeRepository,
     ValuationRepository,
 )
@@ -82,6 +84,8 @@ def _bind_repositories(manager, session) -> None:
     manager.provider_limits = MarketDataProviderLimitsRepository(session)
     manager.provider_requests = MarketDataProviderRequestRepository(session)
     manager.market_data_snapshots = MarketDataSnapshotRepository(session)
+    manager.strategy_bars = StrategyBarRepository(session)
+    manager.strategy_signals = StrategySignalRepository(session)
 
 
 class DBSessionManager:

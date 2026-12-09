@@ -3,7 +3,17 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Text, Boolean, DateTime, Numeric, ForeignKey, BigInteger, Index, Integer
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -212,6 +222,104 @@ class MarketDataSnapshot(Base):
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)  # raw payload
 
 
+class StrategySignal(Base):
+    __tablename__ = "strategy_signals"
+
+    signal_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    strategy_id: Mapped[str] = mapped_column(Text, nullable=False)
+    strategy_type: Mapped[str] = mapped_column(Text, nullable=False)
+    provider: Mapped[str | None] = mapped_column(Text, nullable=True)
+    symbol: Mapped[str] = mapped_column(Text, nullable=False)
+    interval: Mapped[str] = mapped_column(Text, nullable=False)
+    bar_index: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    bar_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    previous_state: Mapped[str] = mapped_column(Text, nullable=False)
+    state: Mapped[str] = mapped_column(Text, nullable=False)
+    state_changed: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    price: Mapped[Decimal] = mapped_column(Numeric, nullable=False)
+    indicators: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    metadata_: Mapped[dict[str, Any]] = mapped_column("metadata", JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "strategy_id",
+            "bar_time",
+            name="uq_strategy_signals_strategy_bar_time",
+        ),
+        Index("ix_strategy_signals_symbol_time", "symbol", "bar_time"),
+    )
+
+
+class StrategyBar(Base):
+    __tablename__ = "strategy_bars"
+
+    bar_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    provider: Mapped[str] = mapped_column(Text, nullable=False)
+    symbol: Mapped[str] = mapped_column(Text, nullable=False)
+    interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    bucket_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    open: Mapped[Decimal] = mapped_column(Numeric, nullable=False)
+    high: Mapped[Decimal] = mapped_column(Numeric, nullable=False)
+    low: Mapped[Decimal] = mapped_column(Numeric, nullable=False)
+    close: Mapped[Decimal] = mapped_column(Numeric, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "provider",
+            "symbol",
+            "interval_seconds",
+            "bucket_start",
+            name="uq_strategy_bars_candle",
+        ),
+    )
+
+
+class StrategyConfiguration(Base):
+    __tablename__ = "strategy_configurations"
+
+    strategy_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    strategy_type: Mapped[str] = mapped_column(Text, nullable=False)
+    symbol: Mapped[str] = mapped_column(Text, nullable=False)
+    asset_class: Mapped[str] = mapped_column(Text, nullable=False)
+    market_data_provider: Mapped[str] = mapped_column(Text, nullable=False)
+    currency: Mapped[str] = mapped_column(Text, nullable=False, default="USD")
+    params: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    bar_interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    book_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("books.book_id"), nullable=True
+    )
+    quantity: Mapped[Decimal | None] = mapped_column(Numeric, nullable=True)
+    execution_mode: Mapped[str] = mapped_column(Text, nullable=False, default="PAPER")
+    status: Mapped[str] = mapped_column(Text, nullable=False, default="ACTIVE")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now
+    )
+
+    __table_args__ = (
+        Index(
+            "ix_strategy_configurations_market_series",
+            "market_data_provider",
+            "symbol",
+            "bar_interval_seconds",
+        ),
+    )
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
 
@@ -230,4 +338,6 @@ class AuditLog(Base):
 
     __table_args__ = (
         Index("ix_audit_logs_created_at", "created_at"),
+        Index("ix_audit_logs_entity", "entity_type", "entity_id"),
+        Index("ix_audit_logs_correlation_id", "correlation_id"),
     )

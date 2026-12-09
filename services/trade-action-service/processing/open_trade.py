@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 import metrics
@@ -17,7 +18,7 @@ from shared.trading_shared.enums import (
     TradeSource,
     TradeStatus,
 )
-from shared.trading_shared.models import Instrument, Trade
+from shared.trading_shared.models import Book, Instrument, Trade
 from shared.trading_shared.money import to_decimal
 from shared.trading_shared.terms import (
     FuturesTerms,
@@ -52,9 +53,13 @@ class _Terms:
 
 
 def _normalize_trade_source(source_value):
-    """Keep TRADING_TICKET and GENERATED. Anything else is GENERATED."""
+    """Keep known trade sources. Anything else is GENERATED."""
     normalized = (source_value or "").strip().upper()
-    if normalized in (TradeSource.TRADING_TICKET.value, TradeSource.GENERATED.value):
+    if normalized in (
+        TradeSource.TRADING_TICKET.value,
+        TradeSource.GENERATED.value,
+        TradeSource.STRATEGY_SERVICE.value,
+    ):
         return normalized
     return TradeSource.GENERATED.value
 
@@ -76,14 +81,92 @@ def parse_reference_timestamp(value):
     return parsed.astimezone(timezone.utc)
 
 
-async def _reject_open_trade(db, note, action_type, client_request_id, symbol, enqueued_at) -> None:
+async def _reject_open_trade(
+    db, note, action_type, client_request_id, symbol, enqueued_at, *, payload=None
+) -> None:
+    """Drop the in-flight Processing row, then commit only the rejection."""
     logging.error(
         "OPEN_TRADE rejected: %s for client_request_id %s",
         note,
         client_request_id,
     )
+    await db.rollback()
+    body = {
+        "action_type": action_type,
+        "client_request_id": client_request_id,
+        "symbol": symbol,
+        "reason": note,
+    }
+    if payload:
+        body.update(payload)
+    append_audit(
+        db.session,
+        EventType.DB_REJECT,
+        f"OPEN_TRADE rejected: {note}",
+        service_name=_SERVICE_NAME,
+        severity=Severity.WARNING,
+        entity_type=EntityType.TRADE.value,
+        correlation_id=client_request_id,
+        payload=body,
+    )
     await db.commit()
     metrics.record_error(action_type, client_request_id, symbol, note, enqueued_at)
+
+
+async def _require_book(db, data, action_type, client_request_id, symbol, enqueued_at) -> bool:
+    """Reject an open whose asset class does not match the book's expected class."""
+    book_id = data.get("book_id")
+    asset_class = (data.get("asset_class") or "").strip().upper()
+    if not book_id:
+        await _reject_open_trade(
+            db, "missing book_id", action_type, client_request_id, symbol, enqueued_at
+        )
+        return False
+    try:
+        parsed_book_id = uuid.UUID(str(book_id))
+    except (ValueError, TypeError, AttributeError):
+        await _reject_open_trade(
+            db,
+            f"invalid book_id {book_id}",
+            action_type,
+            client_request_id,
+            symbol,
+            enqueued_at,
+        )
+        return False
+    result = await db.execute(select(Book).where(Book.book_id == parsed_book_id).limit(1))
+    book = result.scalars().first()
+    if book is None:
+        await _reject_open_trade(
+            db,
+            f"book {book_id} not found",
+            action_type,
+            client_request_id,
+            symbol,
+            enqueued_at,
+            payload={"book_id": str(book_id)},
+        )
+        return False
+    expected = (book.expected_asset_class or "").strip().upper()
+    if expected != asset_class:
+        await _reject_open_trade(
+            db,
+            (
+                f"asset_class {asset_class or 'missing'} does not match "
+                f"book {book_id} expected_asset_class {expected}"
+            ),
+            action_type,
+            client_request_id,
+            symbol,
+            enqueued_at,
+            payload={
+                "book_id": str(book_id),
+                "asset_class": asset_class,
+                "expected_asset_class": expected,
+            },
+        )
+        return False
+    return True
 
 
 async def _option_terms(db, data, action_type, client_request_id, symbol, enqueued_at) -> _Terms | None:
@@ -136,17 +219,12 @@ async def _irs_terms(db, data, action_type, client_request_id, symbol, enqueued_
     required_irs = ("notional", "fixed_rate", "maturity_years", "direction")
     missing_irs = [key for key in required_irs if data.get(key) is None]
     if missing_irs:
-        logging.error(
-            "OPEN_TRADE IRS rejected: missing params %s for client_request_id %s",
-            missing_irs,
-            client_request_id,
-        )
-        await db.commit()
-        metrics.record_error(
+        await _reject_open_trade(
+            db,
+            f"missing IRS params {missing_irs}",
             action_type,
             client_request_id,
             symbol,
-            f"missing IRS params {missing_irs}",
             enqueued_at,
         )
         return None
@@ -154,16 +232,12 @@ async def _irs_terms(db, data, action_type, client_request_id, symbol, enqueued_
     fixed_rate = to_decimal(data.get("fixed_rate"))
     maturity_years = to_decimal(data.get("maturity_years"))
     if notional is None or fixed_rate is None or maturity_years is None:
-        logging.error(
-            "OPEN_TRADE IRS rejected: non-numeric params for client_request_id %s",
-            client_request_id,
-        )
-        await db.commit()
-        metrics.record_error(
+        await _reject_open_trade(
+            db,
+            "non-numeric IRS params",
             action_type,
             client_request_id,
             symbol,
-            "non-numeric IRS params",
             enqueued_at,
         )
         return None
@@ -236,6 +310,7 @@ async def _ignore_duplicate(db, action_type, client_request_id, symbol, enqueued
         "Duplicate OPEN_TRADE ignored (unique conflict): client_request_id %s",
         client_request_id,
     )
+    await db.rollback()
     append_audit(
         db.session,
         EventType.DB_REJECT,
@@ -253,6 +328,8 @@ async def open_trade(db, data, *, action_type, client_request_id, symbol, enqueu
     book_id = data.get("book_id")
     asset_class = data.get("asset_class")
     symbol = data.get("symbol")
+    if not await _require_book(db, data, action_type, client_request_id, symbol, enqueued_at):
+        return None
     instrument = await db.instruments.get_by_symbol_async(symbol)
     if not instrument:
         logging.info("Instrument not found: %s. Creating new instrument.", symbol)

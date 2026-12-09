@@ -14,11 +14,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest"]
+dev = ["pytest", "numpy", "pandas", "hypothesis"]
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["shared*"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests/unit"]
+testpaths = ["tests/unit", "tests/strategies", "tests/indicators", "tests/properties"]
+markers = [
+    "strategy: strategy replay, control numbers, split replay, and property invariants",
+    "properties: strategy invariants (no look-ahead, determinism, warmup, states, quotes, memory)",
+    "integration: service started in Docker Compose against local infrastructure",
+]

@@ -1,17 +1,25 @@
+import json
 import sys
 import threading
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from uuid import UUID
+from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import UUID
 
 BACKEND = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(BACKEND))
 
 from shared.trading_shared.audit import AuditLogger, append_audit
+from shared.trading_shared.redact import redact_secrets
 from shared.trading_shared.audit_retention import purge_expired
 from shared.trading_shared.db import engine
 from shared.trading_shared.enums import EventType, Severity
-from shared.trading_shared.models import AuditLog, Trade
+from shared.trading_shared.models import AuditLog, Book, Trade
+from shared.trading_shared.serialization import _json_ready, object_snapshot
 
 MIGRATION = (
     BACKEND
@@ -33,12 +41,78 @@ def test_trade_and_audit_indexes_are_declared():
     audit_indexes = {index.name for index in AuditLog.__table__.indexes}
     assert "ix_trades_book_id_status" in trade_indexes
     assert "ix_audit_logs_created_at" in audit_indexes
+    assert "ix_audit_logs_entity" in audit_indexes
+    assert "ix_audit_logs_correlation_id" in audit_indexes
 
 
 def test_audit_index_migration_merges_the_two_heads():
     text = MIGRATION.read_text()
     assert '("f3a7c9e1b204", "c3a91e7b2f10")' in text
     assert "ix_audit_logs_created_at" in text
+
+
+def test_redact_secrets_strips_provider_query_keys():
+    text = redact_secrets(
+        "401 for url 'https://api.example/query?series_id=DGS10&api_key=SECRET&file_type=json'"
+    )
+    assert "SECRET" not in text
+    assert "api_key=***" in text
+    assert redact_secrets("https://finnhub.io/api/v1/quote?symbol=AAPL&token=abc123") == (
+        "https://finnhub.io/api/v1/quote?symbol=AAPL&token=***"
+    )
+
+
+def test_json_ready_returns_text_for_every_value():
+    book_id = UUID("22222222-2222-2222-2222-222222222222")
+    when = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    values = [
+        book_id,
+        when,
+        Decimal("1.50"),
+        {"book_id": book_id, "opened_at": when, "quantity": Decimal("2"), "flags": [True, None]},
+        [book_id, Decimal("2")],
+    ]
+    rendered = [_json_ready(value) for value in values]
+    assert all(isinstance(text, str) for text in rendered)
+    assert json.loads(rendered[0]) == str(book_id)
+    assert json.loads(rendered[3])["flags"] == [True, None]
+    assert json.loads(rendered[3])["quantity"] == 2
+    assert json.loads(rendered[4]) == [str(book_id), 2]
+
+
+def test_object_snapshot_copies_the_row_once():
+    book = Book(name="Equity", expected_asset_class="EQUITY", is_active=True)
+    before = object_snapshot(book)
+    book.expected_asset_class = "FX"
+    book.is_active = False
+    after = object_snapshot(book)
+    assert isinstance(before, dict)
+    assert isinstance(after, dict)
+    assert before["expected_asset_class"] == "EQUITY"
+    assert before["is_active"] is True
+    assert after["expected_asset_class"] == "FX"
+    assert after["is_active"] is False
+
+
+def test_object_snapshot_is_always_an_object():
+    trade_id = UUID("11111111-1111-1111-1111-111111111111")
+    as_of = datetime(2026, 1, 2, 3, 4, 5)
+    snapshot = object_snapshot(
+        {
+            "trade_id": trade_id,
+            "tenors": ("1M", "2M"),
+            "rate": Decimal("1.25"),
+            "as_of": as_of,
+        }
+    )
+    plain = object_snapshot(SimpleNamespace(name="Equity", flags=("a", "b")))
+    assert snapshot == {
+        "trade_id": str(trade_id),
+        "tenors": ["1M", "2M"],
+        "rate": 1.25,
+        "as_of": as_of.isoformat(),
+    }
+    assert plain == {"name": "Equity", "flags": ["a", "b"]}
 
 
 def test_append_audit_stages_a_row_without_committing():

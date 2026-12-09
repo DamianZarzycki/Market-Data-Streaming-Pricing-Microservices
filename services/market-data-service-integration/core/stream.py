@@ -3,6 +3,7 @@ import json
 import logging
 import random
 import threading
+import time
 from datetime import datetime, timezone
 
 from fastapi import status
@@ -11,6 +12,10 @@ from shared.trading_shared.env import env_bool, env_float
 from shared.trading_shared.http_errors import ApiError
 from core.polling import read_poll_symbols
 from core.runtime import get_quote_service
+
+# Trade-action accepts a quote for 120s. Persisting every mock tick would
+# write dozens of rows a second; this keeps one fresh row inside that window.
+_MOCK_PERSIST_SECONDS = 30.0
 
 BASE_PRICES = {
     "AAPL": 336.13,
@@ -98,7 +103,7 @@ def open_quote_stream(provider: str | None, mock_query: str):
             names,
             symbols,
         )
-        return iter_mock_quote_events(names, symbols)
+        return iter_mock_quote_events(names, symbols, service)
 
     logging.info(
         "Client connected to market-data stream providers=%s symbols=%s",
@@ -108,8 +113,9 @@ def open_quote_stream(provider: str | None, mock_query: str):
     return iter_subscriber(subscribe(provider_keys))
 
 
-# Async generator: awaits asyncio.sleep between ticks. Mock frames are not persisted.
-async def iter_mock_quote_events(providers: list[str], symbols: list[str]):
+# Async generator: awaits asyncio.sleep between ticks.
+# A throttled copy of each tick is persisted so trade-action can see the same quote.
+async def iter_mock_quote_events(providers: list[str], symbols: list[str], quote_service=None):
     yield ": connected (mock)\n\n"
     interval = mock_interval_seconds()
     prices = {
@@ -117,6 +123,7 @@ async def iter_mock_quote_events(providers: list[str], symbols: list[str]):
         for provider in providers
         for symbol in symbols
     }
+    last_persisted = 0.0
     logging.info(
         "Streaming MOCK quotes providers=%s symbols=%s interval=%ss",
         providers,
@@ -126,6 +133,10 @@ async def iter_mock_quote_events(providers: list[str], symbols: list[str]):
 
     while True:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        persist = (
+            quote_service is not None
+            and time.monotonic() - last_persisted >= _MOCK_PERSIST_SECONDS
+        )
         for symbol in symbols:
             for provider in providers:
                 key = (provider, symbol)
@@ -142,7 +153,11 @@ async def iter_mock_quote_events(providers: list[str], symbols: list[str]):
                     "received_at": now,
                     "raw_payload": {"mock": True},
                 }
+                if persist:
+                    quote_service.persist_quote(payload)
                 yield f"event: quote\ndata: {json.dumps(payload)}\n\n"
+        if persist:
+            last_persisted = time.monotonic()
         await asyncio.sleep(interval)
 
 

@@ -90,7 +90,7 @@ def test_snapshot_returns_a_copy_and_skips_the_database():
 
         assert response.status_code == 200
         assert response.json() == {"ACME": {"symbol": "ACME", "last": 10}}
-        assert len(seen) == 1
+        assert seen == []
 
         view = asyncio.run(worker_mod.snapshot_view())
         view["NEW"] = {"symbol": "NEW"}

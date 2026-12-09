@@ -145,9 +145,11 @@ class PollWorkers:
                     continue
                 successful_curve_payloads.append(curve_payload)
 
-            enqueued_count, dropped_count = self._curve_persistence_worker.enqueue_many(
+            enqueued_count, dropped = self._curve_persistence_worker.enqueue_many(
                 successful_curve_payloads
             )
+            if dropped:
+                await self._curve_persistence_worker.audit_queue_drops(dropped)
             self._persist_yield_quotes(successful_curve_payloads)
             persisted_total, persist_errors_total = self._curve_persistence_worker.totals()
             return {
@@ -155,7 +157,7 @@ class PollWorkers:
                 "providers": provider_keys,
                 "fetched": len(successful_curve_payloads),
                 "enqueued": enqueued_count,
-                "dropped": dropped_count,
+                "dropped": len(dropped),
                 "queue_size": self._curve_persistence_worker.queue_size(),
                 "persisted_total": persisted_total,
                 "persist_errors_total": persist_errors_total,

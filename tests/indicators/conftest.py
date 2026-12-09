@@ -1,0 +1,26 @@
+import os
+import sys
+from pathlib import Path
+
+BACKEND = Path(__file__).resolve().parents[2]
+SERVICE = BACKEND / "services" / "strategy-service"
+for entry in (str(BACKEND), str(SERVICE)):
+    if entry not in sys.path:
+        sys.path.insert(0, entry)
+
+if not os.environ.get("DATABASE_URL"):
+    os.environ["DATABASE_URL"] = "sqlite:///:memory:"
+
+os.environ.setdefault("MARKET_DATA_SERVICE_URL", "http://market-data-service:8001")
+os.environ.setdefault(
+    "MARKET_DATA_INTEGRATION_URL",
+    "http://market-data-service-integration:8005",
+)
+os.environ.setdefault("PRICING_SERVICE_URL", "http://pricing-service:8002")
+os.environ.setdefault("BOOKS_SERVICE_URL", "http://books-service:8004")
+os.environ.setdefault("TRADE_ACTION_SERVICE_URL", "http://trade-action-service:8080")
+os.environ.setdefault(
+    "TRADE_GENERATION_SERVICE_URL",
+    "http://trade-generation-service:8007",
+)
+os.environ.setdefault("BLOTTER_SERVICE_URL", "http://blotter-service:8006")

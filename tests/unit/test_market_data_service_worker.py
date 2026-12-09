@@ -20,6 +20,7 @@ def _reset(market):
     silence_audit(worker.audit_logger)
     worker.subscribers.clear()
     worker.market_tick_data_state = {}
+    worker._last_full_snapshot_at = 0.0
     worker.stats["generated_events"] = 0
     worker.stats["last_event_time"] = None
     _drain(worker.db_queue)
@@ -166,14 +167,18 @@ def test_market_worker_runs_one_tick_then_stops(market, monkeypatch):
     async def persist(data):
         order.append("curves")
 
+    async def snapshot(data):
+        order.append("snapshot")
+
     monkeypatch.setattr(worker.asyncio, "sleep", sleep)
     monkeypatch.setattr(worker, "persist_curves", persist)
+    monkeypatch.setattr(worker, "persist_full_snapshot", snapshot)
     monkeypatch.setattr(worker, "publish_tick_to_stream", lambda data: order.append("publish"))
 
     with pytest.raises(StopWorker):
         asyncio.run(worker.market_worker())
 
-    assert order == ["generate", "curves", "publish", "sleep"]
+    assert order == ["generate", "curves", "publish", "snapshot", "sleep"]
     assert worker.market_tick_data_state == ticks
     assert worker.db_queue.get_nowait() == ticks
 

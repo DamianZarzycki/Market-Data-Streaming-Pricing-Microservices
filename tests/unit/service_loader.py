@@ -34,6 +34,18 @@ _COLLIDING = (
     "metrics",
     "actions",
     "processing",
+    "state_machine",
+    "signals",
+    "runner",
+    "schemas",
+    "persistence",
+    "execution",
+    "strategy_registry",
+    "replay",
+    "orchestration",
+    "domain",
+    "market_data",
+    "observability",
 )
 
 

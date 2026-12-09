@@ -32,6 +32,7 @@ def _reset(pricing):
     worker.last_valuation_symbol = None
     worker.last_valuation_asset_class = None
     worker.http_client = None
+    worker._pricing_gaps.clear()
     calculation = pricing["calculation"]
     # A queue binds to the loop that first waits on it. Each test gets a new one.
     metrics_queue = asyncio.Queue()
@@ -273,6 +274,7 @@ def test_provider_pricing_worker_prices_eligible_trades_once_per_pair(pricing, m
         priced.append(trade.trade_id)
         if trade.trade_id == "bad":
             raise RuntimeError("price failed")
+        return {"trade_id": trade.trade_id}
 
     async def sleep(seconds):
         raise StopWorker()

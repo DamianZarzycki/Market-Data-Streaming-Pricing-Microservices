@@ -1,4 +1,5 @@
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import load_only
 
 from shared.trading_shared.enums import TradeStatus
@@ -11,6 +12,8 @@ from shared.trading_shared.models import (
     MarketDataProviderRequest,
     MarketDataSnapshot,
     MarketDataSpotPrice,
+    StrategyBar,
+    StrategySignal,
     Trade,
     Valuation,
 )
@@ -409,13 +412,21 @@ class MarketDataProviderQuoteRepository:
     def add(self, quote: MarketDataProviderQuote):
         self.db_session.add(quote)
 
+    def _latest_identity(self, provider, symbol):
+        """Match the stored provider and symbol ignoring case.
+
+        Quotes are stored as the provider sent them (`ALPHA_VANTAGE`). Strategy
+        signals and trade actions use the lowercase provider key.
+        """
+        return (
+            func.lower(MarketDataProviderQuote.provider) == str(provider).strip().lower(),
+            func.upper(MarketDataProviderQuote.symbol) == str(symbol).strip().upper(),
+        )
+
     def _latest_query(self, provider, symbol):
         return (
             self.db_session.query(MarketDataProviderQuote)
-            .filter(
-                MarketDataProviderQuote.provider == provider,
-                MarketDataProviderQuote.symbol == symbol,
-            )
+            .filter(*self._latest_identity(provider, symbol))
             .order_by(MarketDataProviderQuote.received_at.desc())
         )
 
@@ -456,10 +467,7 @@ class MarketDataProviderQuoteRepository:
     def _latest_statement(self, provider, symbol):
         return (
             select(MarketDataProviderQuote)
-            .where(
-                MarketDataProviderQuote.provider == provider,
-                MarketDataProviderQuote.symbol == symbol,
-            )
+            .where(*self._latest_identity(provider, symbol))
             .order_by(MarketDataProviderQuote.received_at.desc())
             .limit(1)
         )
@@ -491,6 +499,46 @@ class MarketDataProviderQuoteRepository:
         )
         result = await self.db_session.execute(statement)
         return result.scalars().first()
+
+    async def list_recent_async(
+        self,
+        provider,
+        symbol,
+        *,
+        since=None,
+        limit=10_000,
+    ):
+        """Recent quote inputs for strategy warm-up, oldest first."""
+        filters = [
+            func.lower(MarketDataProviderQuote.provider) == str(provider).lower(),
+            func.upper(MarketDataProviderQuote.symbol) == str(symbol).upper(),
+            MarketDataProviderQuote.provider_timestamp.is_not(None),
+        ]
+        if since is not None:
+            filters.append(MarketDataProviderQuote.provider_timestamp >= since)
+        newest_ids = (
+            select(MarketDataProviderQuote.quote_id)
+            .where(*filters)
+            .order_by(MarketDataProviderQuote.provider_timestamp.desc())
+            .limit(limit)
+        )
+        statement = (
+            select(MarketDataProviderQuote)
+            .where(MarketDataProviderQuote.quote_id.in_(newest_ids))
+            .options(
+                load_only(
+                    MarketDataProviderQuote.provider,
+                    MarketDataProviderQuote.symbol,
+                    MarketDataProviderQuote.bid,
+                    MarketDataProviderQuote.ask,
+                    MarketDataProviderQuote.last,
+                    MarketDataProviderQuote.provider_timestamp,
+                )
+            )
+            .order_by(MarketDataProviderQuote.provider_timestamp.asc())
+        )
+        result = await self.db_session.execute(statement)
+        return result.scalars().all()
 
     def get_latest_for_symbol(self, symbol, asset_class):
         return (
@@ -526,15 +574,7 @@ class MarketDataProviderQuoteRepository:
 
     # Async read: awaits AsyncSession.execute. Sync services keep get_latest.
     async def get_latest_async(self, provider, symbol):
-        statement = (
-            select(MarketDataProviderQuote)
-            .where(
-                MarketDataProviderQuote.provider == provider,
-                MarketDataProviderQuote.symbol == symbol,
-            )
-            .order_by(MarketDataProviderQuote.received_at.desc())
-            .limit(1)
-        )
+        statement = self._latest_statement(provider, symbol)
         result = await self.db_session.execute(statement)
         return result.scalars().first()
 
@@ -580,4 +620,78 @@ class MarketDataSnapshotRepository:
 
     def add(self, snapshot: MarketDataSnapshot):
         self.db_session.add(snapshot)
+
+
+class StrategyBarRepository:
+    def __init__(self, db_session):
+        self.db_session = db_session
+
+    async def insert(
+        self,
+        *,
+        provider,
+        symbol,
+        interval_seconds,
+        bucket_start,
+        open,
+        high,
+        low,
+        close,
+    ) -> bool:
+        statement = (
+            pg_insert(StrategyBar)
+            .values(
+                provider=provider,
+                symbol=symbol,
+                interval_seconds=interval_seconds,
+                bucket_start=bucket_start,
+                open=open,
+                high=high,
+                low=low,
+                close=close,
+            )
+            .on_conflict_do_nothing(constraint="uq_strategy_bars_candle")
+            .returning(StrategyBar.bar_id)
+        )
+        result = await self.db_session.execute(statement)
+        return result.scalar_one_or_none() is not None
+
+    async def list_recent(self, *, provider, symbol, interval_seconds, limit=200):
+        statement = (
+            select(StrategyBar)
+            .where(
+                StrategyBar.provider == provider,
+                StrategyBar.symbol == symbol,
+                StrategyBar.interval_seconds == interval_seconds,
+            )
+            .order_by(StrategyBar.bucket_start.desc())
+            .limit(limit)
+        )
+        result = await self.db_session.execute(statement)
+        return result.scalars().all()
+
+
+class StrategySignalRepository:
+    def __init__(self, db_session):
+        self.db_session = db_session
+
+    async def insert(self, values: dict) -> bool:
+        statement = (
+            pg_insert(StrategySignal)
+            .values(**values)
+            .on_conflict_do_nothing(constraint="uq_strategy_signals_strategy_bar_time")
+            .returning(StrategySignal.signal_id)
+        )
+        result = await self.db_session.execute(statement)
+        return result.scalar_one_or_none() is not None
+
+    async def list_recent(self, *, strategy_id=None, symbol=None, limit=50):
+        statement = select(StrategySignal)
+        if strategy_id is not None:
+            statement = statement.where(StrategySignal.strategy_id == strategy_id)
+        if symbol is not None:
+            statement = statement.where(StrategySignal.symbol == symbol)
+        statement = statement.order_by(StrategySignal.bar_time.desc()).limit(limit)
+        result = await self.db_session.execute(statement)
+        return result.scalars().all()
 

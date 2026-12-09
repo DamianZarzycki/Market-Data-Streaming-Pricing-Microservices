@@ -8,6 +8,7 @@ from shared.trading_shared.db import AsyncDBSessionManager
 from shared.trading_shared.enums import EventType, ServiceStatus, Severity
 from shared.trading_shared.env import env_float, env_int
 from shared.trading_shared.models import AuditLog
+from shared.trading_shared.redact import redact_secrets
 
 QUOTE_SERVICE = "quote_service"
 CURVE_SERVICE = "curve_service"
@@ -100,13 +101,19 @@ def record_success(source: str, payload: dict) -> None:
 def record_error(source: str, payload: dict) -> None:
     now = _now_iso()
     error = payload.get("error")
-    error_text = str(error) if error is not None else None
+    error_text = redact_secrets(str(error)) if error is not None else None
+    stored = {
+        "provider": payload.get("provider"),
+        "symbol": payload.get("symbol"),
+        "error": error_text,
+        "status": payload.get("status"),
+    }
     with _lock:
         bucket = _state[source]
         if bucket["last_query_time"] is None:
             bucket["last_query_time"] = now
         bucket["error_count"] += 1
-        bucket["last_error"] = _error_view(now, payload)
+        bucket["last_error"] = _error_view(now, stored)
         error_count = bucket["error_count"]
 
     enqueue(
@@ -116,13 +123,7 @@ def record_error(source: str, payload: dict) -> None:
             "message": f"{source} fetch error: {payload.get('provider')} {error_text}",
             "entity_type": source,
             "entity_id": payload.get("symbol") or payload.get("provider"),
-            "payload": {
-                "provider": payload.get("provider"),
-                "symbol": payload.get("symbol"),
-                "error": error_text,
-                "status": payload.get("status"),
-                "error_count": error_count,
-            },
+            "payload": {**stored, "error_count": error_count},
         }
     )
 
@@ -177,8 +178,9 @@ async def _flush(buffer: list[dict]) -> None:
         logging.info("Flushed %s fetch audit events", len(entries))
         buffer.clear()
     except Exception:
-        logging.exception("Failed to persist fetch audit batch of %s", len(entries))
-        buffer.clear()
+        # Leave the events in the buffer. The next timeout or full batch retries
+        # them. Clearing here dropped FETCH_ERROR rows while the database was down.
+        logging.exception("Failed to persist fetch audit batch of %s; will retry", len(entries))
 
 
 # Async task: awaits audit_queue.get, then AsyncSession.commit on flush.

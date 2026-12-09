@@ -7,7 +7,7 @@ from typing import Any, cast
 import httpx2
 from fastapi.testclient import TestClient
 
-from service_loader import load_service, silence_audit
+from service_loader import RecordingDB, load_service, silence_audit
 
 
 @contextmanager
@@ -191,3 +191,51 @@ def test_stream_yields_one_frame_from_the_subscriber_queue(monkeypatch):
     assert response.headers["content-type"].startswith("text/event-stream")
     assert response.content == b": connected\n\n" + message.encode()
     assert stream_hub.subscribers == []
+
+
+def test_fetch_audit_flush_keeps_the_buffer_when_commit_fails(monkeypatch):
+    load_service("market-data-service-integration")
+    audit_mod = sys.modules["core.audit"]
+    failed = RecordingDB(commit_error=RuntimeError("db down"))
+    failed.audit = failed
+    monkeypatch.setattr(audit_mod, "AsyncDBSessionManager", lambda: failed)
+    buffer = [
+        {
+            "event_type": "FETCH_ERROR",
+            "severity": "ERROR",
+            "message": "boom",
+            "payload": {},
+        }
+    ]
+
+    asyncio.run(audit_mod._flush(buffer))
+
+    assert buffer[0]["message"] == "boom"
+    assert failed.commits == 0
+
+    saved = RecordingDB()
+    saved.audit = saved
+    monkeypatch.setattr(audit_mod, "AsyncDBSessionManager", lambda: saved)
+    asyncio.run(audit_mod._flush(buffer))
+
+    assert buffer == []
+    assert saved.commits == 1
+    assert saved.records[0].message == "boom"
+
+
+def test_record_error_strips_the_api_key_before_enqueue():
+    load_service("market-data-service-integration")
+    audit_mod = sys.modules["core.audit"]
+    audit_mod.record_error(
+        audit_mod.QUOTE_SERVICE,
+        {
+            "provider": "FRED",
+            "symbol": "USD",
+            "error": "401 for url https://api.stlouisfed.org/fred?api_key=SECRET&file_type=json",
+            "status": "error",
+        },
+    )
+    event = audit_mod.audit_queue.get_nowait()
+    assert "SECRET" not in event["message"]
+    assert "SECRET" not in event["payload"]["error"]
+    assert "api_key=***" in event["payload"]["error"]

@@ -6,6 +6,8 @@ from shared.trading_shared.money import to_decimal
 from shared.trading_shared.db import AsyncDBSessionManager
 from shared.trading_shared.enums import EntityType, EventType
 from shared.trading_shared.models import MarketDataProviderQuote, MarketDataSnapshot
+from shared.trading_shared.redact import redact_secrets
+from shared.trading_shared.serialization import object_snapshot
 
 db_queue: asyncio.Queue = asyncio.Queue()
 audit_logger = AuditLogger("market-data-service-integration")
@@ -52,21 +54,32 @@ async def db_worker():
                 db.market_data_snapshots.add(snapshot)
                 await db.commit()
             logging.info("Stored %s quote for %s last=%s", provider_name, symbol, quote.get("last"))
+            stored = object_snapshot(record, drop=("raw_payload",))
             await audit_logger.ainfo(
                 EventType.DB_CREATE,
                 f"Stored {provider_name} quote for {symbol}",
                 entity_type=EntityType.MARKET_DATA.value,
-                payload={"provider": provider_name, "symbol": symbol, "last": quote.get("last")},
+                entity_id=stored.get("quote_id") or "",
+                payload={"after": stored},
             )
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            logging.error("Failed to persist provider quote for %s %s: %s", provider_name, symbol, e)
+            error_text = redact_secrets(str(e))
+            logging.error(
+                "Failed to persist provider quote for %s %s: %s",
+                provider_name,
+                symbol,
+                error_text,
+            )
             await audit_logger.aerror(
                 EventType.DB_ERROR,
-                f"Failed to persist {provider_name} quote for {symbol}: {e}",
+                f"Failed to persist {provider_name} quote for {symbol}: {error_text}",
                 entity_type=EntityType.MARKET_DATA.value,
-                payload={"provider": provider_name, "symbol": symbol, "error": str(e), "quote": quote},
+                payload={
+                    "error": error_text,
+                    "quote": object_snapshot(quote, drop=("raw_payload",)),
+                },
             )
         finally:
             db_queue.task_done()

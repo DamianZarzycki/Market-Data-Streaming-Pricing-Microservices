@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -10,10 +11,11 @@ from market_data_simulator import MarketDataSimulator
 
 from shared.trading_shared.audit import AuditLogger
 from shared.trading_shared.db import AsyncDBSessionManager
-from shared.trading_shared.env import env_int
+from shared.trading_shared.env import env_float, env_int
 from shared.trading_shared.enums import (
     AssetClass,
     CurveType,
+    EntityType,
     EventType,
     IRSDirection,
     ServiceStatus,
@@ -43,6 +45,10 @@ health_stats = {
     "last_asset_type": None,
 }
 batch_size = env_int("MARKET_DATA_PERSIST_BATCH_SIZE", 30)
+FULL_SNAPSHOT_INTERVAL_SECONDS = env_float(
+    "MARKET_DATA_FULL_SNAPSHOT_SECONDS", 60.0, minimum=1.0
+)
+_last_full_snapshot_at = 0.0
 
 market_simulator = MarketDataSimulator()
 
@@ -304,6 +310,18 @@ async def persist_full_snapshot(market_tick_data):
         )
 
 
+async def _maybe_persist_full_snapshot() -> None:
+    """Write the in-memory book once per interval. A read of GET /snapshot is not a snapshot."""
+    global _last_full_snapshot_at
+    now = time.monotonic()
+    if now - _last_full_snapshot_at < FULL_SNAPSHOT_INTERVAL_SECONDS:
+        return
+    with data_lock:
+        snapshot = dict(market_tick_data_state)
+    _last_full_snapshot_at = now
+    await persist_full_snapshot(snapshot)
+
+
 # Async task: awaits the curve commit and asyncio.sleep. Neither blocks the event loop.
 async def market_worker():
     interval_ms = env_int("TICK_INTERVAL_MS", 100)
@@ -315,6 +333,7 @@ async def market_worker():
         await persist_curves(new_ticks)
         publish_tick_to_stream(new_ticks)
         db_queue.put_nowait(new_ticks)
+        await _maybe_persist_full_snapshot()
         await asyncio.sleep(sleep_seconds)
 
 
@@ -432,17 +451,10 @@ def health_view():
     return {**health_stats, "active_subscribers": subscriber_count}
 
 
-# Async: the dict copy is in memory; the await is the audit insert on AsyncSession.
 async def snapshot_view() -> dict[str, dict[str, Any]]:
+    """In-memory read. The periodic FULL row is what SNAPSHOT_GENERATED records."""
     with data_lock:
-        market_tick_data = dict(market_tick_data_state)
-    await audit_logger.ainfo(
-        EventType.SNAPSHOT_GENERATED,
-        "Market Data service snapshot generated",
-        entity_type="Service",
-        correlation_id="",
-    )
-    return market_tick_data
+        return dict(market_tick_data_state)
 
 
 def subscribe():
@@ -467,6 +479,29 @@ def unsubscribe(subscriber):
         f"Client {subscriber['id']} disconnected from stream. "
         f"Active subscribers: {subscriber_count}"
     )
+    return subscriber_count
+
+
+async def note_subscriber_connected(subscriber) -> None:
+    with data_lock:
+        subscriber_count = len(subscribers)
+    await audit_logger.ainfo(
+        EventType.STREAM_CONNECTED,
+        f"Client {subscriber['id']} connected to stream",
+        entity_type=EntityType.MARKET_DATA.value,
+        entity_id=subscriber["id"],
+        payload={"active_subscribers": subscriber_count},
+    )
+
+
+async def note_subscriber_disconnected(subscriber, subscriber_count: int) -> None:
+    await audit_logger.ainfo(
+        EventType.STREAM_DISCONNECTED,
+        f"Client {subscriber['id']} disconnected from stream",
+        entity_type=EntityType.MARKET_DATA.value,
+        entity_id=subscriber["id"],
+        payload={"active_subscribers": subscriber_count},
+    )
 
 
 # Async generator: awaits asyncio.Queue.get, which suspends this task and holds no thread.
@@ -478,4 +513,5 @@ async def iter_subscriber(subscriber):
                 break
             yield message
     finally:
-        unsubscribe(subscriber)
+        subscriber_count = unsubscribe(subscriber)
+        await note_subscriber_disconnected(subscriber, subscriber_count)

@@ -1,0 +1,7 @@
+# Docker runs this service from /app. "." exposes the canonical
+# service packages; "../.." exposes backend/shared.
+# Keeping a service-local config avoids module-name collisions with
+# the other microservices during static analysis.
+# The virtualenv lives in the backend config this file extends.
+extends = "../../pyrefly.toml"
+search-path = [".", "../.."]

@@ -2,6 +2,7 @@ import asyncio
 import sys
 import threading
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi.testclient import TestClient
@@ -129,9 +130,11 @@ def test_trades_forwards_query_filters():
             "/trades",
             params={
                 "book_id": "b1",
+                "client_request_id": "request-1",
                 "asset_class": "EQUITY",
                 "status": "ACTIVE",
                 "symbol": "ACME",
+                "source": "STRATEGY_SERVICE",
                 "first_only": "yes",
                 "page": 2,
                 "limit": 5,
@@ -142,9 +145,11 @@ def test_trades_forwards_query_filters():
     assert response.json() == {"trades": [{"trade_id": "t1", "valuation": None}]}
     assert captured == {
         "book_id": "b1",
+        "client_request_id": "request-1",
         "asset_class": "EQUITY",
         "status": "ACTIVE",
         "symbol": "ACME",
+        "source": "STRATEGY_SERVICE",
         "first_only": True,
         "page": 2,
         "limit": 5,
@@ -266,12 +271,73 @@ def test_trade_valuations_wraps_the_list():
     }
 
 
-def test_trade_audit_logs_is_an_empty_200():
-    with _client() as (client, _, _, _):
+def test_trade_audit_logs_returns_the_trade_rows():
+    with _client() as (client, trades, _, _):
+        async def fetch_trade_audit_logs(session, trade_id, **kwargs):
+            assert trade_id == NIL_ID
+            return [
+                {
+                    "audit_id": "a1",
+                    "event_type": "DB_CREATE",
+                    "message": "Trade opened: " + NIL_ID,
+                    "service_name": "trade-action-service",
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                }
+            ]
+
+        trades.fetch_trade_audit_logs = fetch_trade_audit_logs
         response = client.get("/trades/" + NIL_ID + "/audit-logs")
 
     assert response.status_code == 200
-    assert response.content == b""
+    assert response.json() == {
+        "audit_logs": [
+            {
+                "audit_id": "a1",
+                "event_type": "DB_CREATE",
+                "message": "Trade opened: " + NIL_ID,
+                "service_name": "trade-action-service",
+                "created_at": "2026-01-01T00:00:00+00:00",
+            }
+        ]
+    }
+
+
+def test_trade_audit_query_matches_the_trade_and_its_requests():
+    with _client() as (_, trades, _, _):
+        captured = {}
+
+        class _Result:
+            def scalars(self):
+                return self
+
+            def all(self):
+                return []
+
+        class _Session:
+            async def execute(self, statement):
+                captured["statement"] = statement
+                return _Result()
+
+        logs = asyncio.run(
+            trades.fetch_trade_audit_logs(
+                _Session(),
+                TRADE_ID,
+                trade=SimpleNamespace(
+                    client_request_id="open-1",
+                    metadata_payload={"close_client_request_id": "close-1"},
+                ),
+            )
+        )
+
+    assert logs == []
+    compiled = str(
+        captured["statement"].compile(compile_kwargs={"literal_binds": True})
+    )
+    assert "audit_logs" in compiled
+    assert TRADE_ID in compiled
+    assert "open-1" in compiled
+    assert "close-1" in compiled
+    assert "TRADE" in compiled
 
 
 def test_lifespan_starts_the_worker_and_stops_it():

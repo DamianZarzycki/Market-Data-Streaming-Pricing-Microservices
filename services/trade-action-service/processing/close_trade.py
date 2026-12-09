@@ -10,6 +10,7 @@ from shared.trading_shared.audit import append_audit
 from shared.trading_shared.enums import EntityType, EventType, Severity, TradeSide, TradeStatus
 from shared.trading_shared.models import Valuation
 from shared.trading_shared.money import json_number, to_decimal
+from shared.trading_shared.serialization import object_snapshot
 
 _SERVICE_NAME = "trade-action-service"
 
@@ -32,6 +33,7 @@ class ClosedTrade:
     symbol: object
     realized_pnl: Decimal
     process_note: str
+    before: dict
 
 
 def _is_long(side) -> bool:
@@ -47,27 +49,29 @@ def _is_duplicate_close(trade, client_request_id) -> bool:
     return close_req == client_request_id
 
 
-async def _commit_then_audit(db, stage_audit) -> None:
-    await db.commit()
+async def _reject_after_rollback(db, stage_audit) -> None:
+    """Drop the Processing row, then commit only the rejection."""
+    await db.rollback()
     stage_audit()
     await db.commit()
 
 
 async def _missing_trade(db, trade_id, action_type, client_request_id, symbol, enqueued_at) -> None:
     logging.error("Trade not found in database with ID: %s", trade_id)
+    trade_key = str(trade_id)
 
     def stage_audit():
         _stage(
             db,
             EventType.DB_ERROR,
             Severity.WARNING,
-            f"CLOSE_TRADE failed: trade {trade_id} not found",
+            f"CLOSE_TRADE failed: trade {trade_key} not found",
             entity_type=EntityType.TRADE.value,
-            entity_id=str(trade_id),
+            entity_id=trade_key,
             correlation_id=client_request_id,
         )
 
-    await _commit_then_audit(db, stage_audit)
+    await _reject_after_rollback(db, stage_audit)
     metrics.record_error(action_type, client_request_id, symbol, "trade not found", enqueued_at)
 
 
@@ -77,6 +81,7 @@ async def _duplicate_trade(db, trade_id, action_type, client_request_id, symbol,
         client_request_id,
         trade_id,
     )
+    trade_key = str(trade_id)
 
     def stage_audit():
         _stage(
@@ -85,32 +90,35 @@ async def _duplicate_trade(db, trade_id, action_type, client_request_id, symbol,
             Severity.WARNING,
             f"Duplicate CLOSE_TRADE ignored for client_request_id {client_request_id}",
             entity_type=EntityType.TRADE.value,
+            entity_id=trade_key,
             correlation_id=client_request_id,
         )
 
-    await _commit_then_audit(db, stage_audit)
+    await _reject_after_rollback(db, stage_audit)
     metrics.record_duplicate(action_type, client_request_id, symbol, enqueued_at)
 
 
 async def _inactive_trade(db, trade, action_type, client_request_id, symbol, enqueued_at) -> None:
-    logging.warning("Trade %s is already closed or inactive.", trade.trade_id)
+    trade_key = str(trade.trade_id)
+    trade_symbol = trade.symbol or symbol
+    logging.warning("Trade %s is already closed or inactive.", trade_key)
 
     def stage_audit():
         _stage(
             db,
             EventType.DB_REJECT,
             Severity.WARNING,
-            f"CLOSE_TRADE rejected: trade {trade.trade_id} is not ACTIVE",
+            f"CLOSE_TRADE rejected: trade {trade_key} is not ACTIVE",
             entity_type=EntityType.TRADE.value,
-            entity_id=str(trade.trade_id),
+            entity_id=trade_key,
             correlation_id=client_request_id,
         )
 
-    await _commit_then_audit(db, stage_audit)
+    await _reject_after_rollback(db, stage_audit)
     metrics.record_error(
         action_type,
         client_request_id,
-        trade.symbol or symbol,
+        trade_symbol,
         "trade not ACTIVE",
         enqueued_at,
     )
@@ -212,6 +220,17 @@ def _mark_closed(db, trade, data, close_price, market_data_timestamp, client_req
     )
     logging.info("Closing valuation for trade %s", trade.trade_id)
     db.valuations.add(closing_valuation)
+    append_audit(
+        db.session,
+        EventType.DB_CREATE,
+        f"Closing valuation recorded for trade {trade.trade_id}",
+        service_name=_SERVICE_NAME,
+        severity=Severity.INFO,
+        entity_type=EntityType.VALUATION.value,
+        entity_id=str(closing_valuation.valuation_id),
+        correlation_id=client_request_id,
+        payload={"after": object_snapshot(closing_valuation)},
+    )
     # TODO Cache clearing clear cache of trade for trade close
     logging.info("Closed trade %s", trade.trade_id)
     return pnl
@@ -240,6 +259,7 @@ async def close_trade(db, data, *, action_type, client_request_id, symbol, enque
         )
         return None
 
+    before = object_snapshot(trade)
     pnl = _mark_closed(
         db, trade, data, close_price, market_data_timestamp, client_request_id, is_long
     )
@@ -249,4 +269,5 @@ async def close_trade(db, data, *, action_type, client_request_id, symbol, enque
         symbol=symbol,
         realized_pnl=pnl,
         process_note="realized PnL written",
+        before=before,
     )

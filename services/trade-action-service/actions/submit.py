@@ -20,7 +20,7 @@ from api.schemas import (
 )
 from shared.trading_shared.db import AsyncDBSessionManager
 from shared.trading_shared.audit import append_audit
-from shared.trading_shared.enums import ActionType, EventType, Severity
+from shared.trading_shared.enums import ActionType, EntityType, EventType, Severity
 from shared.trading_shared.env import env_int
 
 MAX_BATCH_SIZE = env_int("TRADE_ACTION_MAX_BATCH_SIZE", 100)
@@ -34,7 +34,15 @@ def batch_too_long() -> str:
     return f"Batch exceeds the maximum of {MAX_BATCH_SIZE} trade actions"
 
 
-async def _audit(event_type, severity, message, *, correlation_id="", payload=None) -> None:
+async def _audit(
+    event_type,
+    severity,
+    message,
+    *,
+    correlation_id="",
+    entity_type="",
+    payload=None,
+) -> None:
     """Stage one audit row on its own async session and commit it.
 
     The 400/503 rows have no request transaction to join, so they open and
@@ -48,6 +56,7 @@ async def _audit(event_type, severity, message, *, correlation_id="", payload=No
                 message,
                 service_name=_SERVICE_NAME,
                 severity=severity,
+                entity_type=entity_type,
                 correlation_id=correlation_id,
                 payload=payload,
             )
@@ -88,13 +97,16 @@ async def _validate_item(item: dict) -> tuple[ActionEnvelope | None, str | None]
 
 async def _reject_single(item: dict, error: str) -> None:
     logging.warning("Rejected request: %s", error)
+    client_request_id = item.get("client_request_id")
     await _audit(
         EventType.DB_REJECT,
         Severity.WARNING,
         f"Trade action rejected: {error}",
+        entity_type=EntityType.TRADE.value,
+        correlation_id=client_request_id if isinstance(client_request_id, str) else "",
         payload={
             "action_type": item.get("action_type"),
-            "client_request_id": item.get("client_request_id"),
+            "client_request_id": client_request_id,
         },
     )
     metrics.record_rejected(
@@ -126,7 +138,8 @@ async def _overload(item: dict, *, batch: bool, accepted_so_far: int | None) -> 
             EventType.DB_ERROR,
             Severity.ERROR,
             "Trade action queue full during batch processing",
-            correlation_id=client_request_id,
+            entity_type=EntityType.TRADE.value,
+            correlation_id=client_request_id if isinstance(client_request_id, str) else "",
         )
         message = _BATCH_OVERLOADED
     else:
@@ -135,7 +148,8 @@ async def _overload(item: dict, *, batch: bool, accepted_so_far: int | None) -> 
             EventType.DB_ERROR,
             Severity.ERROR,
             f"Trade action queue full. Rejected: {client_request_id}",
-            correlation_id=client_request_id,
+            entity_type=EntityType.TRADE.value,
+            correlation_id=client_request_id if isinstance(client_request_id, str) else "",
         )
         message = _OVERLOADED
     metrics.record_overload(
@@ -171,18 +185,21 @@ async def submit_trade_action_batch(items: list) -> BatchAcceptedResponse:
     for index, item in enumerate(items):
         if not isinstance(item, dict):
             errors.append(f"Item {index}: {_NOT_AN_OBJECT}")
+            await _audit(
+                EventType.DB_REJECT,
+                Severity.WARNING,
+                f"Trade action rejected: {_NOT_AN_OBJECT}",
+                entity_type=EntityType.TRADE.value,
+                payload={"index": index, "reason": _NOT_AN_OBJECT},
+            )
             metrics.record_rejected(None, None, None, _NOT_AN_OBJECT)
             continue
 
         action, error = await _validate_item(item)
         if error or action is None:
-            errors.append(f"Item {index}: {error}")
-            metrics.record_rejected(
-                item.get("action_type"),
-                item.get("client_request_id"),
-                item.get("symbol"),
-                error,
-            )
+            message = error or "Invalid trade action"
+            errors.append(f"Item {index}: {message}")
+            await _reject_single(item, message)
             continue
 
         try:

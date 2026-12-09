@@ -2,14 +2,14 @@ import asyncio
 import logging
 
 import httpx2
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 
 from decimal import Decimal
 
-from shared.trading_shared.enums import TradeStatus
+from shared.trading_shared.enums import EntityType, TradeStatus
 from shared.trading_shared.env import env, env_float
 from shared.trading_shared.money import MONEY_Q, json_number, quantize, to_decimal
-from shared.trading_shared.models import Trade
+from shared.trading_shared.models import AuditLog, Trade
 from shared.trading_shared.repositories import TradeRepository, ValuationRepository
 from shared.trading_shared.serialization import serialize
 from cache.valuation_cache_service import ValuationCacheService
@@ -112,12 +112,16 @@ async def fetch_trades(
     first_only,
     page,
     limit,
+    client_request_id=None,
+    source=None,
 ):
     rows = await TradeRepository(session).get_trades_async(
+        client_request_id=client_request_id,
         book_id=book_id,
         asset_class=asset_class,
         status=status,
         symbol=symbol,
+        source=source,
         first_only=first_only,
         page=page,
         limit=limit,
@@ -134,6 +138,44 @@ async def fetch_trades(
     ]
 
 
+def _correlation_text(value) -> str | None:
+    if value is None:
+        return None
+    if hasattr(value, "as_string"):
+        value = value.as_string()
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
+
+
+async def fetch_trade_audit_logs(session, trade_id: str, *, trade=None):
+    """Rows for this trade id, plus the open and close requests that name it."""
+    if trade is None:
+        trade = await TradeRepository(session).get_by_id_async(trade_id)
+    correlations = []
+    if trade is not None:
+        metadata = getattr(trade, "metadata_payload", None)
+        close_request = metadata.get("close_client_request_id") if isinstance(metadata, dict) else None
+        for candidate in (
+            _correlation_text(getattr(trade, "client_request_id", None)),
+            _correlation_text(close_request),
+        ):
+            if candidate and candidate not in correlations:
+                correlations.append(candidate)
+    clauses = [
+        and_(
+            AuditLog.entity_type == EntityType.TRADE.value,
+            AuditLog.entity_id == str(trade_id),
+        )
+    ]
+    clauses.extend(AuditLog.correlation_id == correlation_id for correlation_id in correlations)
+    result = await session.execute(
+        select(AuditLog).where(or_(*clauses)).order_by(AuditLog.created_at.asc(), AuditLog.audit_id.asc())
+    )
+    return [serialize(row) for row in result.scalars().all()]
+
+
 async def fetch_trade_by_id(session, trade_id: str):
     trade = await TradeRepository(session).get_by_id_async(trade_id)
     if not trade:
@@ -144,7 +186,7 @@ async def fetch_trade_by_id(session, trade_id: str):
         "trade": serialized_trade,
         "latest_valuation": _cache.get_latest_valuation(trade_id),
         "valuation_history": [serialize(valuation) for valuation in valuations],
-        "audit_logs": [],
+        "audit_logs": await fetch_trade_audit_logs(session, trade_id, trade=trade),
     }
 
 
